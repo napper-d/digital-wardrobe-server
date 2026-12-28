@@ -1,0 +1,81 @@
+server:
+  port: ${SERVER_PORT:8080}
+  tomcat:
+    max-http-form-post-size: 20MB
+    max-swallow-size: 20MB
+
+spring:
+  application:
+    name: digital-wardrobe-server
+  # 自动读取项目根目录 .env（KEY=VALUE）；已存在的系统环境变量优先
+  config:
+    import: optional:file:./.env[.properties]
+  datasource:
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:digital_wardrobe}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:wardrobe123}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 10000
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 12MB
+  jackson:
+    time-zone: Asia/Shanghai
+    date-format: yyyy-MM-dd'T'HH:mm:ss
+    default-property-inclusion: always
+  mvc:
+    throw-exception-if-no-handler-found: true
+  web:
+    resources:
+      add-mappings: false
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    jdbc-type-for-null: 'NULL'
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+app:
+  # 会话有效期（小时）
+  session-ttl-hours: ${SESSION_TTL_HOURS:168}
+  # 临时照片清理阈值（小时）
+  temp-photo-ttl-hours: ${TEMP_PHOTO_TTL_HOURS:24}
+  # 照片访问地址签名密钥（本地存储用；生产务必改成随机值）
+  sign-secret: ${APP_SIGN_SECRET:digital-wardrobe-local-sign-secret-change-me}
+  # 临时访问地址有效期（秒）
+  access-url-ttl-seconds: ${ACCESS_URL_TTL_SECONDS:1800}
+  # 开发联调开关：true 时外部服务（微信/天气/识别/试穿）返回本地模拟结果，默认 false 走真实接口
+  dev-stub: ${DEV_STUB_ENABLED:false}
+  wechat:
+    app-id: ${WECHAT_APP_ID:}
+    app-secret: ${WECHAT_APP_SECRET:}
+  qweather:
+    api-host: ${QWEATHER_API_HOST:}
+    key-id: ${QWEATHER_KEY_ID:}
+    dev-id: ${QWEATHER_DEV_ID:}
+    project-id: ${QWEATHER_PROJECT_ID:}
+    private-key-path: ${QWEATHER_PRIVATE_KEY_PATH:secrets/qweather_ed25519_private.pem}
+  dashscope:
+    api-key: ${DASHSCOPE_API_KEY:}
+    base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com}
+    vision-model: ${BAILIAN_VISION_MODEL:qwen-vl-max}
+    tryon-model: ${BAILIAN_TRYON_MODEL:aitryon}
+  storage:
+    type: ${STORAGE_TYPE:local}
+    local-dir: ${STORAGE_LOCAL_DIR:./data/photos}
+    public-base-url: ${STORAGE_PUBLIC_BASE_URL:}
+
+logging:
+  level:
+    root: INFO
+    com.digitalwardrobe: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"

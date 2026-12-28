@@ -1,0 +1,90 @@
+# 数字衣橱后端（digital-wardrobe-server）
+
+Spring Boot 3 + MyBatis-Plus + MySQL 8，Java 21。覆盖用户、衣物、搭配推荐、模拟试穿四个子系统，对外提供无状态 Bearer 令牌接口，可本地运行，也可容器化部署到云托管。
+
+## 目录结构
+
+```
+src/main/java/com/digitalwardrobe/
+  common/        统一返回 Result、错误码、BizException、全局异常处理、登录拦截器与 UserContextHolder
+  config/        Web / MyBatis-Plus / 属性配置
+  controller/    UserController、ClothingController、RecommendationController、TryOnController
+  dto/           UserDtos、ClothingDtos、RecommendDtos、TryOnDtos（请求/响应对象）
+  entity/        18 张表对应的实体
+  mapper/        MyBatis-Plus Mapper
+  service/       四个子系统的 Service 接口与 impl 实现
+  client/        跨子系统调用（UserClient、RecommendClient、ClothingClient）
+  external/      外部服务：微信登录、和风天气（JWT EdDSA）、百炼视觉识别、AI 试衣、对象存储
+src/main/resources/
+  application.yml            配置（支持环境变量与项目根目录 .env）
+  db/                        可移植的建表与种子 SQL（MySQL 8）
+```
+
+## 数据库初始化
+
+- 方式一：`docker compose up -d mysql`，挂载 `src/main/resources/db` 自动执行建表与种子数据（56 个标签、16 个城市、认证方式）。
+- 方式二：已有 MySQL 8 实例时，按文件名顺序执行 `src/main/resources/db/*.sql`。
+- 默认库名 `digital_wardrobe`，连接参数可用 `DB_HOST / DB_PORT / DB_NAME / DB_USERNAME / DB_PASSWORD` 覆盖。
+
+## 配置
+
+复制 `.env.example` 为 `.env` 并填写（`.env` 与 `secrets/` 不入库）。应用启动时读取项目根目录 `.env`，已存在的系统环境变量优先。
+
+| 变量 | 说明 |
+|---|---|
+| `SERVER_PORT` | 服务端口，默认 8080 |
+| `DB_HOST / DB_PORT / DB_NAME / DB_USERNAME / DB_PASSWORD` | 数据库连接 |
+| `SESSION_TTL_HOURS` | 登录会话有效期（小时），默认 168 |
+| `APP_SIGN_SECRET` | 照片访问地址签名密钥，生产环境务必更换 |
+| `DEV_STUB_ENABLED` | `true` 时外部服务走本地模拟（微信、天气、识别、试穿），默认 `false` 走真实接口 |
+| `WECHAT_APP_ID / WECHAT_APP_SECRET` | 微信小程序登录（`jscode2session`） |
+| `QWEATHER_API_HOST / QWEATHER_KEY_ID / QWEATHER_DEV_ID / QWEATHER_PROJECT_ID / QWEATHER_PRIVATE_KEY_PATH` | 和风天气 JWT EdDSA 凭据 |
+| `DASHSCOPE_API_KEY / DASHSCOPE_BASE_URL / BAILIAN_VISION_MODEL / BAILIAN_TRYON_MODEL` | 阿里云百炼（`qwen-vl-max` 识别、`aitryon` 试穿） |
+| `STORAGE_TYPE / STORAGE_LOCAL_DIR` | 对象存储，当前 `local` 写本地目录 |
+| `STORAGE_PUBLIC_BASE_URL` | 外部服务访问照片的公网前缀（云端部署或真实试穿时必填，或改用对象存储公网地址） |
+
+## 构建与运行
+
+```powershell
+# 打包（本机 Maven Central 受限时使用随附的 maven-settings.xml）
+$env:MAVEN_OPTS="-Duser.language=en -Duser.country=US"
+mvn -s maven-settings.xml -DskipTests package
+
+# 真实外部服务模式（读取 .env）
+.\run-local.ps1
+
+# 本地模拟模式（无需外部凭据，便于前端联调）
+.\run-local.ps1 -DevStub
+```
+
+启动后监听 `http://127.0.0.1:8080`，日志输出到标准输出（云托管可直接采集）。登录、照片访问地址等无需令牌，其余接口需要 `Authorization: Bearer <token>`。
+
+## 外部服务说明
+
+- **微信登录**：`/user/login` 用 `tempCredential`（`wx.login` 的 code）调用 `jscode2session` 换取 openid；真机/开发者工具的真实 code 才能换取成功。
+- **和风天气**：先按城市 ID 调 Geo 接口取经纬度，再并发拉取当日天气实况与预报；请求头带 `Accept-Encoding: gzip` 并手动解压；失败按契约返回 `4301` 及 `retryable`。
+- **百炼视觉识别**：上传照片后调用 `qwen-vl-max` 输出品类、子类、颜色、季节建议，识别失败不阻断手工填写。
+- **AI 试衣**：`aitryon` 异步提交并轮询；结果图需要外部服务可访问的公网照片地址（`STORAGE_PUBLIC_BASE_URL` 或对象存储）。
+- **对象存储**：`Storage` 接口隔离，本地目录实现已提供；接入 COS 时新增实现并切换配置即可，业务代码不变。
+- **开发模拟（DEV_STUB_ENABLED=true）**：微信按 code 哈希生成 openid，天气生成合成数据，识别按文件名/哈希给建议，试穿两次轮询后返回占位 PNG（`stub://placeholder/{requestId}`）。
+
+## 返回约定
+
+- 成功：`{"code":1,"msg":"success","data":...}`
+- 失败仍返回 HTTP 200，`code` 为业务错误码：`2001` 输入有误、`2002` 子类与品类不匹配、`2003` 批量超 50 件、`3001` 数据错误、`3002` 版本冲突、`3003` 撤销超时、`4001` 外部服务不可用、`4002` 上传失败、`4301` 天气不可用、`4401/4402/4403` 试穿失败/确认中/保存失败、`5001` 未登录、`5002` 会话失效、`5003` 无权访问、`6001` 系统错误。
+
+## 容器化部署
+
+```bash
+mvn -s maven-settings.xml -DskipTests package
+docker build -t digital-wardrobe-server .
+docker run -p 8080:8080 --env-file .env -v $(pwd)/data/photos:/app/data/photos digital-wardrobe-server
+```
+
+- 镜像仅包含 JRE 21 与可执行 jar，日志直接打到 stdout。
+- 会话与照片访问地址均为无状态签名，可直接部署多实例。
+- 云端需要提供可访问的 MySQL 8、照片持久化目录或对象存储，并在 `.env` 中配置相应变量；微信云托管部署时小程序 `utils/config.js` 切换 `mode: 'cloud'` 即可通过 `wx.cloud.callContainer` 调用。
+
+## 测试脚本
+
+开发期端到端冒烟脚本位于 `C:\Users\duby0\AppData\Local\Temp\opencode\smoke.py`（模拟模式 83 项检查）与 `real_test.py`（真实天气/登录路径核验），不属于工程源码。

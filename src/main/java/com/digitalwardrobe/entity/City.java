@@ -1,0 +1,19 @@
+package com.digitalwardrobe.entity;
+
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+import lombok.Data;
+
+import java.time.LocalDateTime;
+
+@Data
+@TableName("city")
+public class City {
+    @TableId(type = IdType.INPUT)
+    private String cityId;
+    private String name;
+    private String adm1;
+    private String country;
+    private LocalDateTime updatedAt;
+}
