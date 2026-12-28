@@ -39,9 +39,9 @@ src/main/resources/
 | `DEV_STUB_ENABLED` | `true` 时外部服务走本地模拟（微信、天气、识别、试穿），默认 `false` 走真实接口 |
 | `WECHAT_APP_ID / WECHAT_APP_SECRET` | 微信小程序登录（`jscode2session`） |
 | `QWEATHER_API_HOST / QWEATHER_KEY_ID / QWEATHER_DEV_ID / QWEATHER_PROJECT_ID / QWEATHER_PRIVATE_KEY_PATH` | 和风天气 JWT EdDSA 凭据 |
-| `DASHSCOPE_API_KEY / DASHSCOPE_BASE_URL / BAILIAN_VISION_MODEL / BAILIAN_TRYON_MODEL` | 阿里云百炼（`qwen-vl-max` 识别、`aitryon` 试穿） |
+| `DASHSCOPE_API_KEY / DASHSCOPE_BASE_URL / BAILIAN_VISION_MODEL / BAILIAN_TRYON_MODEL` | 阿里云百炼：视觉模型（如 `qwen4-max`、`qwen-vl-max`）做属性识别；试穿模型支持 `qwen-image` 系列（如 `qwen-image-2.1-turbo`）或 `aitryon` 系列 |
 | `STORAGE_TYPE / STORAGE_LOCAL_DIR` | 对象存储，当前 `local` 写本地目录 |
-| `STORAGE_PUBLIC_BASE_URL` | 外部服务访问照片的公网前缀（云端部署或真实试穿时必填，或改用对象存储公网地址） |
+| `STORAGE_PUBLIC_BASE_URL` | 外部服务访问照片的公网前缀（云端部署或 `aitryon` 试穿时必填；`qwen-image` 试穿与识别在本地由服务端转 Base64 传入，可不填） |
 
 ## 构建与运行
 
@@ -63,8 +63,10 @@ mvn -s maven-settings.xml -DskipTests package
 
 - **微信登录**：`/user/login` 用 `tempCredential`（`wx.login` 的 code）调用 `jscode2session` 换取 openid；真机/开发者工具的真实 code 才能换取成功。
 - **和风天气**：先按城市 ID 调 Geo 接口取经纬度，再并发拉取当日天气实况与预报；请求头带 `Accept-Encoding: gzip` 并手动解压；失败按契约返回 `4301` 及 `retryable`。
-- **百炼视觉识别**：上传照片后调用 `qwen-vl-max` 输出品类、子类、颜色、季节建议，识别失败不阻断手工填写。
-- **AI 试衣**：`aitryon` 异步提交并轮询；结果图需要外部服务可访问的公网照片地址（`STORAGE_PUBLIC_BASE_URL` 或对象存储）。
+- **百炼视觉识别**：上传照片后调用视觉模型（如 `qwen4-max`）输出品类、子类、颜色、季节建议；未配置公网照片前缀时以 Base64 data URL 传入图片；识别失败不阻断手工填写。
+- **AI 试衣**：按 `BAILIAN_TRYON_MODEL` 自动选择协议，异步提交并轮询任务状态：
+  - `qwen-image` 系列（如 `qwen-image-2.1-turbo`）：走千问图像生成与编辑异步接口（`/api/v1/services/aigc/image-generation/generation`），人物照与衣物图作为参考图连同试穿指令提交；公网图片地址直接传入，本地存储图片由服务端读取转 Base64 data URL，无需公网地址；结果图地址 24 小时有效，由服务端及时下载转存；
+  - `aitryon` 系列：走 AI 试衣异步接口（`/api/v1/services/aigc/image2image/image-synthesis/`），需要外部服务可访问的公网照片地址（`STORAGE_PUBLIC_BASE_URL` 或对象存储）。
 - **对象存储**：`Storage` 接口隔离，本地目录实现已提供；接入 COS 时新增实现并切换配置即可，业务代码不变。
 - **开发模拟（DEV_STUB_ENABLED=true）**：微信按 code 哈希生成 openid，天气生成合成数据，识别按文件名/哈希给建议，试穿两次轮询后返回占位 PNG（`stub://placeholder/{requestId}`）。
 
