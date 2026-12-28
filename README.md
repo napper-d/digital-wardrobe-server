@@ -85,6 +85,7 @@ docker run -p 8080:8080 --env-file .env -v $(pwd)/data/photos:/app/data/photos d
 - 会话与照片访问地址均为无状态签名，可直接部署多实例。
 - 云端需要提供可访问的 MySQL 8、照片持久化目录或对象存储，并在 `.env` 中配置相应变量；微信云托管部署时小程序 `utils/config.js` 切换 `mode: 'cloud'` 即可通过 `wx.cloud.callContainer` 调用。
 
-## 测试脚本
+## 测试
 
-开发期端到端冒烟脚本位于 `C:\Users\duby0\AppData\Local\Temp\opencode\smoke.py`（模拟模式 83 项检查）与 `real_test.py`（真实天气/登录路径核验），不属于工程源码。
+- 单元测试（识别结果解析与标签字典映射、试穿本地任务号与错误码映射）：`mvn -s maven-settings.xml test`（12 项）。
+- 开发期端到端冒烟脚本位于 `C:\Users\duby0\AppData\Local\Temp\opencode\smoke.py`（模拟模式 83 项检查）、`tryon_planA_test.py`（试穿方案 A 状态机 17 项：额度不足、生成失败、结果拒绝、待保存重试、25 秒状态待确认与迟到回填）与 `real_test.py`（真实天气/登录路径核验），不属于工程源码。
