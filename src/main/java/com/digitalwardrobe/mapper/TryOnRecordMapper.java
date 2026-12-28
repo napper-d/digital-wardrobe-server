@@ -33,6 +33,28 @@ public interface TryOnRecordMapper extends BaseMapper<TryOnRecord> {
                              @Param("newStatus") String newStatus, @Param("resultPhotoId") Integer resultPhotoId,
                              @Param("completedAt") LocalDateTime completedAt);
 
+    /**
+     * 方案 A：生成中超过 25 秒未返回，置为状态待确认（已完成或已失败等记录不受影响）。
+     */
+    @Update("UPDATE try_on_record SET status = '状态待确认', error_code = #{errorCode} "
+            + "WHERE record_id = #{recordId} AND status = '生成中'")
+    int markConfirming(@Param("recordId") int recordId, @Param("errorCode") String errorCode);
+
+    /**
+     * 方案 A：后台同步调用成功，从非终态（生成中 / 状态待确认）进入待保存；终态记录不被覆盖。
+     */
+    @Update("UPDATE try_on_record SET status = '待保存', temp_key = NULL, error_code = NULL, completed_at = NULL "
+            + "WHERE record_id = #{recordId} AND status IN ('生成中', '状态待确认')")
+    int markWaitSaveFromActive(@Param("recordId") int recordId);
+
+    /**
+     * 方案 A：后台调用失败或迟到失败，从非终态（生成中 / 状态待确认）进入已失败；终态记录不被覆盖。
+     */
+    @Update("UPDATE try_on_record SET status = '已失败', error_code = #{errorCode}, completed_at = #{completedAt} "
+            + "WHERE record_id = #{recordId} AND status IN ('生成中', '状态待确认')")
+    int markFailedFromActive(@Param("recordId") int recordId, @Param("errorCode") String errorCode,
+                             @Param("completedAt") LocalDateTime completedAt);
+
     @Update("UPDATE try_on_record SET profile_id = NULL WHERE profile_id = #{profileId}")
     int clearProfileRef(@Param("profileId") int profileId);
 

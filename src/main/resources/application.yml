@@ -66,8 +66,8 @@ app:
   dashscope:
     api-key: ${DASHSCOPE_API_KEY:}
     base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com}
-    vision-model: ${BAILIAN_VISION_MODEL:qwen-vl-max}
-    tryon-model: ${BAILIAN_TRYON_MODEL:aitryon}
+    vision-model: ${BAILIAN_VISION_MODEL:qwen4-max}
+    tryon-model: ${BAILIAN_TRYON_MODEL:qwen-image-2.1-turbo}
   storage:
     type: ${STORAGE_TYPE:local}
     local-dir: ${STORAGE_LOCAL_DIR:./data/photos}

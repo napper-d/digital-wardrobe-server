@@ -39,8 +39,8 @@ public class AppProperties {
     public static class Dashscope {
         private String apiKey = "";
         private String baseUrl = "https://dashscope.aliyuncs.com";
-        private String visionModel = "qwen-vl-max";
-        private String tryonModel = "aitryon";
+        private String visionModel = "qwen4-max";
+        private String tryonModel = "qwen-image-2.1-turbo";
     }
 
     @Data

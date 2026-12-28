@@ -10,6 +10,7 @@ import com.digitalwardrobe.common.ErrorCode;
 import com.digitalwardrobe.common.ImageUtil;
 import com.digitalwardrobe.common.JsonUtil;
 import com.digitalwardrobe.common.UserContextHolder;
+import com.digitalwardrobe.common.UserContextHolder.SessionUser;
 import com.digitalwardrobe.config.AppProperties;
 import com.digitalwardrobe.dto.ClothingDtos.AvailableVO;
 import com.digitalwardrobe.dto.RecommendDtos.RecommendItemsVO;
@@ -41,6 +42,7 @@ import com.digitalwardrobe.mapper.TagOptionMapper;
 import com.digitalwardrobe.mapper.TryOnRecordMapper;
 import com.digitalwardrobe.service.TryOnService;
 import com.digitalwardrobe.storage.ObjectStorage;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
@@ -63,15 +65,27 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 模拟试穿子系统业务实现（对应详细设计 4.4.7 TryOnServiceImpl）。
  * <p>
  * 覆盖人体档案、试穿任务生命周期（待提交 → 生成中 → 状态待确认 / 待保存 → 已成功 / 已失败 / 结果拒绝）、
- * 试穿历史与搭配方案管理。超时只查询原任务、不自动重提；保存失败只重试转存原结果。
+ * 试穿历史与搭配方案管理。按概要设计 2.5.4 方案 A：上游百炼为同步生成接口，提交时由适配层生成本地任务号写入
+ * external_task_id 并立即返回“生成中”，后台线程调用同步接口并回写本地任务状态；25 秒未返回先置“状态待确认”，
+ * 迟到响应只回填仍处于非终态的记录，不覆盖已成功、已失败、结果拒绝等终态；查询接口只读本地任务状态，
+ * 不请求上游、不自动重提；保存失败保留“待保存”并只重试转存原结果。
  */
 @Service
 public class TryOnServiceImpl implements TryOnService {
@@ -79,6 +93,14 @@ public class TryOnServiceImpl implements TryOnService {
     private static final int HISTORY_PAGE_SIZE = 20;
     private static final long MAX_RESULT_BYTES = 20L * 1024 * 1024;
     private static final int MAX_IMAGE_SIDE = 8192;
+    /** 上游同步调用软超时：超过 25 秒未返回先把记录置为“状态待确认”，不自动重提。 */
+    private static final long SOFT_TIMEOUT_SECONDS = 25;
+    private static final String CODE_TRYON_FAILED = "TRYON_FAILED";
+    private static final String CODE_TRYON_TIMEOUT = "TRYON_TIMEOUT";
+    private static final String CODE_TRYON_BUSY = "TRYON_BUSY";
+    private static final String CODE_RESULT_INVALID = "RESULT_INVALID";
+    private static final int WORKER_THREADS = 4;
+    private static final int SAVE_LOCK_STRIPES = 32;
 
     private static final String STATUS_PENDING_SUBMIT = "待提交";
     private static final String STATUS_GENERATING = "生成中";
@@ -103,6 +125,14 @@ public class TryOnServiceImpl implements TryOnService {
     private final ObjectStorage storage;
     private final AppProperties props;
     private final RestClient downloadClient;
+    private final ExecutorService tryOnExecutor;
+    private final ScheduledExecutorService tryOnTimeoutScheduler;
+    /** 后台生成成功但转存失败时保留原结果地址，供“待保存”重试时只重试转存原结果（不请求上游）。 */
+    private final Map<Integer, String> pendingResultUrls = new ConcurrentHashMap<>();
+    /** 按记录分片的保存锁：同一记录的保存与重试串行执行。 */
+    private final Object[] saveLocks = new Object[SAVE_LOCK_STRIPES];
+    /** 开发联调：stub://flaky/ 结果地址的下载尝试次数。 */
+    private final Map<String, Integer> flakyStubAttempts = new ConcurrentHashMap<>();
 
     public TryOnServiceImpl(BodyProfileMapper bodyProfileMapper, OutfitMapper outfitMapper,
                             TryOnRecordMapper tryOnRecordMapper, ClothingClient clothingClient,
@@ -124,6 +154,26 @@ public class TryOnServiceImpl implements TryOnService {
         factory.setConnectTimeout(Duration.ofSeconds(5));
         factory.setReadTimeout(Duration.ofSeconds(15));
         this.downloadClient = RestClient.builder().requestFactory(factory).build();
+        AtomicInteger workerSeq = new AtomicInteger();
+        this.tryOnExecutor = Executors.newFixedThreadPool(WORKER_THREADS, r -> {
+            Thread t = new Thread(r, "tryon-worker-" + workerSeq.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+        this.tryOnTimeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "tryon-timeout");
+            t.setDaemon(true);
+            return t;
+        });
+        for (int i = 0; i < saveLocks.length; i++) {
+            saveLocks[i] = new Object();
+        }
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        tryOnTimeoutScheduler.shutdownNow();
+        tryOnExecutor.shutdownNow();
     }
 
     private int uid() {
@@ -353,7 +403,7 @@ public class TryOnServiceImpl implements TryOnService {
         log.info("创建试穿任务 userId={} recordId={} requestId={} outfitId={} items={}", userId, rec.getRecordId(),
                 requestId, outfitId, orderedIds);
 
-        // 组装外部请求：人体照与衣物图临时地址
+        // 组装外部请求：人体照与衣物图临时地址（本地存储为带签名地址，有效期 30 分钟，后台线程立即读取）
         String personUrl = clothingClient.getPhotoAccess(profile.getPhotoId(), "人体照片").url();
         List<TryOnClient.Garment> garments = new ArrayList<>();
         for (ItemSlot s : slots) {
@@ -364,51 +414,31 @@ public class TryOnServiceImpl implements TryOnService {
             garments.add(new TryOnClient.Garment(s.slot(), garmentUrl, s.itemId()));
         }
 
-        try {
-            String taskId = tryOnClient.submit(new TryOnClient.TryOnSubmit(requestId, personUrl, garments));
-            if (taskId == null || taskId.isBlank()) {
-                throw new TryOnClient.TryOnException(false, "TRYON_SUBMIT_FAILED", "试穿服务未返回任务号");
-            }
-            if (taskId.length() > 96) {
-                taskId = taskId.substring(0, 96);
-            }
-            tryOnRecordMapper.transition(rec.getRecordId(), STATUS_PENDING_SUBMIT, STATUS_GENERATING, taskId, null, null);
-            rec.setExternalTaskId(taskId);
-            rec.setStatus(STATUS_GENERATING);
-            log.info("试穿任务已提交 userId={} recordId={} externalTaskId={}", userId, rec.getRecordId(), taskId);
-            return new TryOnTaskVO(rec.getRecordId(), STATUS_GENERATING);
-        } catch (TryOnClient.TryOnException e) {
-            if (e.isTimeout()) {
-                String errorCode = code(e.getErrorCode(), "TRYON_SUBMIT_TIMEOUT");
-                tryOnRecordMapper.transition(rec.getRecordId(), STATUS_PENDING_SUBMIT, STATUS_CONFIRMING, null,
-                        errorCode, null);
-                rec.setStatus(STATUS_CONFIRMING);
-                rec.setErrorCode(errorCode);
-                log.warn("试穿任务提交超时转入状态待确认 userId={} recordId={} error={}", userId, rec.getRecordId(),
-                        errorCode);
-                return new TryOnTaskVO(rec.getRecordId(), STATUS_CONFIRMING);
-            }
-            String errorCode = code(e.getErrorCode(), "TRYON_FAILED");
+        // 方案 A：适配层生成本地任务号写入 external_task_id，提交立即返回“生成中”；上游同步调用交给后台线程池
+        String taskId = tryOnClient.newTaskId(requestId);
+        if (taskId == null || taskId.isBlank()) {
+            taskId = "dw-" + java.util.UUID.randomUUID().toString().replace("-", "");
+        }
+        if (taskId.length() > 96) {
+            taskId = taskId.substring(0, 96);
+        }
+        int rows = tryOnRecordMapper.transition(rec.getRecordId(), STATUS_PENDING_SUBMIT, STATUS_GENERATING, taskId, null, null);
+        rec.setExternalTaskId(taskId);
+        rec.setStatus(STATUS_GENERATING);
+        log.info("试穿任务已提交 userId={} recordId={} externalTaskId={}", userId, rec.getRecordId(), taskId);
+        if (rows == 0) {
+            TryOnRecord latest = tryOnRecordMapper.selectById(rec.getRecordId());
+            return new TryOnTaskVO(rec.getRecordId(), latest == null ? rec.getStatus() : latest.getStatus());
+        }
+        TryOnClient.TryOnSubmit submit = new TryOnClient.TryOnSubmit(requestId, personUrl, garments);
+        if (!dispatchBackground(rec.getRecordId(), submit)) {
+            // 后台队列已满：按生成失败处理，允许用户重新发起新任务
             LocalDateTime completedAt = now();
-            tryOnRecordMapper.transition(rec.getRecordId(), STATUS_PENDING_SUBMIT, STATUS_FAILED, null, errorCode,
-                    completedAt);
-            rec.setStatus(STATUS_FAILED);
-            rec.setErrorCode(errorCode);
-            rec.setCompletedAt(completedAt);
-            log.warn("试穿任务提交失败 userId={} recordId={} error={}: {}", userId, rec.getRecordId(), errorCode,
-                    e.getMessage());
-            return new TryOnTaskVO(rec.getRecordId(), STATUS_FAILED);
-        } catch (Exception e) {
-            String errorCode = "TRYON_SUBMIT_FAILED";
-            LocalDateTime completedAt = now();
-            tryOnRecordMapper.transition(rec.getRecordId(), STATUS_PENDING_SUBMIT, STATUS_FAILED, null, errorCode,
-                    completedAt);
-            rec.setStatus(STATUS_FAILED);
-            rec.setErrorCode(errorCode);
-            rec.setCompletedAt(completedAt);
-            log.warn("试穿任务提交异常 userId={} recordId={}: {}", userId, rec.getRecordId(), e.getMessage());
+            tryOnRecordMapper.markFailedFromActive(rec.getRecordId(), CODE_TRYON_BUSY, completedAt);
+            log.warn("试穿后台队列已满，置为已失败 recordId={} error={}", rec.getRecordId(), CODE_TRYON_BUSY);
             return new TryOnTaskVO(rec.getRecordId(), STATUS_FAILED);
         }
+        return new TryOnTaskVO(rec.getRecordId(), STATUS_GENERATING);
     }
 
     // ==================== （6）查询试穿任务 ====================
@@ -417,184 +447,274 @@ public class TryOnServiceImpl implements TryOnService {
     public TryOnQueryVO queryTask(int recordId) {
         TryOnRecord rec = requireOwnedRecord(recordId);
         String status = rec.getStatus() == null ? "" : rec.getStatus();
-        switch (status) {
-            case STATUS_PENDING_SUBMIT -> {
-                return toQueryVO(rec);
+        if (STATUS_WAIT_SAVE.equals(status)) {
+            // 保存失败仅重试保存原结果（已转存的临时文件或内存中保留的原结果地址），不请求上游
+            boolean saved = savePendingWithContext(rec, pendingResultUrls.get(recordId));
+            if (!saved && STATUS_WAIT_SAVE.equals(rec.getStatus())) {
+                throw saveFailed(rec);
             }
-            case STATUS_GENERATING, STATUS_CONFIRMING -> {
-                advance(rec);
-                if (STATUS_WAIT_SAVE.equals(rec.getStatus())) {
-                    throw saveFailed(rec);
+            return toQueryVO(rec);
+        }
+        // 生成中 / 状态待确认 / 已成功 / 已失败 / 结果拒绝 / 待提交：只返回本地任务状态，不请求上游、不自动重提
+        return toQueryVO(rec);
+    }
+
+    // ==================== 方案 A 后台生成与结果回写 ====================
+
+    /**
+     * 提交后台任务并立即返回：线程池调用上游同步接口；25 秒未返回先把记录从“生成中”置为“状态待确认”；
+     * 迟到结果只回填仍处于非终态（生成中 / 状态待确认）的记录，已成功、已失败、结果拒绝等终态不被覆盖。
+     *
+     * @return 是否已成功交给后台线程池（队列已满返回 false）
+     */
+    private boolean dispatchBackground(int recordId, TryOnClient.TryOnSubmit submit) {
+        ScheduledFuture<?> timeoutFuture;
+        try {
+            timeoutFuture = tryOnTimeoutScheduler.schedule(() -> markConfirmingQuietly(recordId),
+                    SOFT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.warn("试穿超时调度失败 recordId={}: {}", recordId, e.getMessage());
+            timeoutFuture = null;
+        }
+        final ScheduledFuture<?> timeoutRef = timeoutFuture;
+        try {
+            tryOnExecutor.submit(() -> {
+                TryOnClient.TryOnTaskState state;
+                try {
+                    state = tryOnClient.generate(submit);
+                } catch (Exception e) {
+                    log.warn("试穿生成调用异常 recordId={}: {}", recordId, e.getMessage());
+                    state = new TryOnClient.TryOnTaskState("FAILED", null, CODE_TRYON_FAILED);
+                } finally {
+                    if (timeoutRef != null) {
+                        timeoutRef.cancel(false);
+                    }
                 }
-                return toQueryVO(rec);
+                handleGenerateResult(recordId, state);
+            });
+            return true;
+        } catch (RejectedExecutionException e) {
+            if (timeoutRef != null) {
+                timeoutRef.cancel(false);
             }
-            case STATUS_WAIT_SAVE -> {
-                boolean saved = savePending(rec, null);
-                if (!saved && STATUS_WAIT_SAVE.equals(rec.getStatus())) {
-                    throw saveFailed(rec);
-                }
-                return toQueryVO(rec);
+            return false;
+        }
+    }
+
+    private void markConfirmingQuietly(int recordId) {
+        try {
+            int rows = tryOnRecordMapper.markConfirming(recordId, CODE_TRYON_TIMEOUT);
+            if (rows > 0) {
+                log.warn("试穿生成超过 {} 秒未返回，进入状态待确认 recordId={}（不自动重提，等待迟到结果或确认失败）",
+                        SOFT_TIMEOUT_SECONDS, recordId);
             }
-            default -> {
-                return toQueryVO(rec);
-            }
+        } catch (Exception e) {
+            log.warn("试穿任务置状态待确认失败 recordId={}: {}", recordId, e.getMessage());
         }
     }
 
     /**
-     * 推进“生成中 / 状态待确认”任务：只查询原任务，超时保持状态待确认；外部成功后先转待保存再校验转存。
+     * 后台同步调用结果回写：成功先转待保存并立即校验、下载转存；失败置为已失败并写入映射后的错误码。
+     * 所有状态迁移都带原状态条件，迟到响应不会覆盖已成功、已失败、结果拒绝等终态。
      */
-    private void advance(TryOnRecord rec) {
-        String from = rec.getStatus();
-        TryOnClient.TryOnTaskState state;
-        try {
-            state = tryOnClient.query(rec.getRequestId(), rec.getExternalTaskId());
-        } catch (TryOnClient.TryOnException e) {
-            if (e.isTimeout() && STATUS_GENERATING.equals(from)) {
-                String errorCode = code(e.getErrorCode(), "TRYON_QUERY_TIMEOUT");
-                int rows = tryOnRecordMapper.transition(rec.getRecordId(), STATUS_GENERATING, STATUS_CONFIRMING,
-                        rec.getExternalTaskId(), errorCode, null);
-                if (rows > 0) {
-                    rec.setStatus(STATUS_CONFIRMING);
-                    rec.setErrorCode(errorCode);
-                }
-                log.warn("试穿任务查询超时转入状态待确认 recordId={} error={}", rec.getRecordId(), errorCode);
-            } else {
-                log.warn("查询试穿任务失败 recordId={} timeout={}: {}", rec.getRecordId(), e.isTimeout(), e.getMessage());
-            }
-            return;
-        } catch (Exception e) {
-            log.warn("查询试穿任务异常 recordId={}: {}", rec.getRecordId(), e.getMessage());
-            return;
-        }
+    private void handleGenerateResult(int recordId, TryOnClient.TryOnTaskState state) {
         if (state == null || state.status() == null) {
+            failActive(recordId, CODE_TRYON_FAILED);
             return;
         }
-        String st = state.status().trim().toUpperCase();
-        if ("FAILED".equals(st)) {
-            String errorCode = code(state.errorCode(), "TRYON_FAILED");
-            LocalDateTime completedAt = now();
-            int rows = tryOnRecordMapper.transition(rec.getRecordId(), from, STATUS_FAILED, rec.getExternalTaskId(),
-                    errorCode, completedAt);
-            if (rows > 0) {
-                rec.setStatus(STATUS_FAILED);
-                rec.setErrorCode(errorCode);
-                rec.setCompletedAt(completedAt);
+        String st = state.status().trim().toUpperCase(Locale.ROOT);
+        if ("SUCCEEDED".equals(st)) {
+            String resultUrl = state.resultUrl();
+            if (resultUrl == null || resultUrl.isBlank()) {
+                failActive(recordId, "TRYON_RESULT_MISSING");
+                return;
             }
-            log.info("试穿任务外部失败 recordId={} error={}", rec.getRecordId(), errorCode);
+            int rows = tryOnRecordMapper.markWaitSaveFromActive(recordId);
+            if (rows == 0) {
+                log.info("试穿结果迟到或任务已进入终态，忽略回填 recordId={}", recordId);
+                return;
+            }
+            pendingResultUrls.put(recordId, resultUrl);
+            TryOnRecord rec = tryOnRecordMapper.selectById(recordId);
+            if (rec == null) {
+                pendingResultUrls.remove(recordId);
+                return;
+            }
+            boolean saved = savePendingWithContext(rec, resultUrl);
+            if (saved) {
+                log.info("试穿后台任务完成 recordId={} status={}", recordId, rec.getStatus());
+            } else if (!STATUS_WAIT_SAVE.equals(rec.getStatus())) {
+                pendingResultUrls.remove(recordId);
+                log.info("试穿后台任务结束 recordId={} status={}", recordId, rec.getStatus());
+            } else {
+                log.warn("试穿结果暂存失败，保留待保存等待重试 recordId={}", recordId);
+            }
             return;
         }
-        if (!"SUCCEEDED".equals(st)) {
-            // PENDING / RUNNING：保持原状态
+        if ("FAILED".equals(st)) {
+            failActive(recordId, code(state.errorCode(), CODE_TRYON_FAILED));
             return;
         }
-        // SUCCEEDED → 先进入待保存
-        int rows = tryOnRecordMapper.transitionWithTempKey(rec.getRecordId(), from, STATUS_WAIT_SAVE, null, null, null);
-        if (rows == 0) {
-            return;
+        // 同步接口不返回 PENDING / RUNNING；未知状态保持原状态，由 25 秒超时进入状态待确认
+        log.warn("试穿同步接口返回未知状态 recordId={} status={}", recordId, st);
+    }
+
+    /** 从非终态（生成中 / 状态待确认）置为已失败并写入 completed_at；若记录已是终态则忽略（迟到响应保护）。 */
+    private void failActive(int recordId, String errorCode) {
+        String code = code(errorCode, CODE_TRYON_FAILED);
+        LocalDateTime completedAt = now();
+        int rows = tryOnRecordMapper.markFailedFromActive(recordId, code, completedAt);
+        if (rows > 0) {
+            pendingResultUrls.remove(recordId);
+            log.info("试穿任务已失败 recordId={} error={}", recordId, code);
+        } else {
+            log.info("试穿失败结果迟到或任务已进入终态，忽略 recordId={} error={}", recordId, code);
         }
-        rec.setStatus(STATUS_WAIT_SAVE);
-        rec.setTempKey(null);
-        rec.setCompletedAt(null);
-        savePending(rec, state.resultUrl());
+    }
+
+    /**
+     * 后台线程没有请求上下文，登记结果照片需要记录所属用户；保存逻辑内部统一补齐并在结束后清理。
+     */
+    private boolean savePendingWithContext(TryOnRecord rec, String resultUrlHint) {
+        SessionUser prev = UserContextHolder.get();
+        boolean changed = false;
+        if (rec.getUserId() != null && (prev == null || prev.userId() != rec.getUserId())) {
+            UserContextHolder.set(new SessionUser(rec.getUserId(), 0, null, null));
+            changed = true;
+        }
+        try {
+            return savePending(rec, resultUrlHint);
+        } finally {
+            if (changed) {
+                UserContextHolder.clear();
+            }
+        }
     }
 
     /**
      * 待保存任务：校验并转存结果图，登记结果照片并置为已成功。
      * 转存/登记失败时保持待保存；内容校验不通过置为结果拒绝。
+     * 同一记录的保存与重试串行执行，避免并发重复登记；重试只使用原结果地址或已转存的临时文件，不请求上游。
      *
-     * @param resultUrlHint 本次刚查询到的结果地址，为空时重新查询原任务获取
+     * @param resultUrlHint 原结果图地址（后台生成成功时保留在内存中，供转存失败后重试原结果）
      * @return 是否已成功
      */
     private boolean savePending(TryOnRecord rec, String resultUrlHint) {
-        String tempKey = rec.getTempKey();
-        boolean stored = tempKey != null && !tempKey.isBlank() && storage.exists(tempKey);
-        if (!stored) {
-            String resultUrl = resultUrlHint;
-            if (resultUrl == null || resultUrl.isBlank()) {
-                try {
-                    TryOnClient.TryOnTaskState state = tryOnClient.query(rec.getRequestId(), rec.getExternalTaskId());
-                    if (state == null || state.status() == null) {
-                        return false;
-                    }
-                    String st = state.status().trim().toUpperCase();
-                    if ("FAILED".equals(st)) {
-                        String errorCode = code(state.errorCode(), "TRYON_FAILED");
-                        LocalDateTime completedAt = now();
-                        int rows = tryOnRecordMapper.transition(rec.getRecordId(), STATUS_WAIT_SAVE, STATUS_FAILED,
-                                rec.getExternalTaskId(), errorCode, completedAt);
-                        if (rows > 0) {
-                            rec.setStatus(STATUS_FAILED);
-                            rec.setErrorCode(errorCode);
-                            rec.setCompletedAt(completedAt);
-                            rec.setTempKey(null);
-                        }
-                        return false;
-                    }
-                    if (!"SUCCEEDED".equals(st)) {
-                        return false;
-                    }
-                    resultUrl = state.resultUrl();
-                } catch (Exception e) {
-                    log.warn("重新读取试穿结果失败 recordId={}: {}", rec.getRecordId(), e.getMessage());
+        int recordId = rec.getRecordId();
+        synchronized (saveLocks[Math.floorMod(recordId, saveLocks.length)]) {
+            TryOnRecord current = tryOnRecordMapper.selectById(recordId);
+            if (current == null) {
+                return false;
+            }
+            if (!STATUS_WAIT_SAVE.equals(current.getStatus())) {
+                copyState(current, rec);
+                return STATUS_SUCCESS.equals(current.getStatus());
+            }
+            String tempKey = current.getTempKey();
+            boolean stored = tempKey != null && !tempKey.isBlank() && storage.exists(tempKey);
+            if (!stored) {
+                String resultUrl = resultUrlHint;
+                if (resultUrl == null || resultUrl.isBlank()) {
+                    resultUrl = pendingResultUrls.get(recordId);
+                }
+                if (resultUrl == null || resultUrl.isBlank()) {
+                    log.warn("缺少待保存试穿结果的原结果地址 recordId={}", recordId);
                     return false;
                 }
-            }
-            byte[] bytes;
-            try {
-                bytes = fetchResultBytes(rec, resultUrl);
-            } catch (Exception e) {
-                log.warn("下载试穿结果失败 recordId={}: {}", rec.getRecordId(), e.getMessage());
-                return false;
-            }
-            if (!isValidResultImage(bytes)) {
-                LocalDateTime completedAt = now();
-                int rows = tryOnRecordMapper.transitionWithTempKey(rec.getRecordId(), STATUS_WAIT_SAVE,
-                        STATUS_RESULT_REJECTED, null, "RESULT_INVALID", completedAt);
-                if (rows > 0) {
-                    rec.setStatus(STATUS_RESULT_REJECTED);
-                    rec.setTempKey(null);
-                    rec.setErrorCode("RESULT_INVALID");
-                    rec.setCompletedAt(completedAt);
+                byte[] bytes;
+                try {
+                    bytes = fetchResultBytes(current, resultUrl);
+                } catch (Exception e) {
+                    log.warn("下载试穿结果失败 recordId={}: {}", recordId, e.getMessage());
+                    return false;
                 }
-                log.info("试穿结果校验不通过 recordId={}", rec.getRecordId());
-                return false;
+                if (!isValidResultImage(bytes)) {
+                    LocalDateTime completedAt = now();
+                    int rows = tryOnRecordMapper.transitionWithTempKey(recordId, STATUS_WAIT_SAVE,
+                            STATUS_RESULT_REJECTED, null, CODE_RESULT_INVALID, completedAt);
+                    if (rows > 0) {
+                        current.setStatus(STATUS_RESULT_REJECTED);
+                        current.setTempKey(null);
+                        current.setErrorCode(CODE_RESULT_INVALID);
+                        current.setCompletedAt(completedAt);
+                    }
+                    pendingResultUrls.remove(recordId);
+                    copyState(current, rec);
+                    log.info("试穿结果校验不通过 recordId={}", recordId);
+                    return false;
+                }
+                boolean png = bytes.length >= 4 && (bytes[0] & 0xFF) == 0x89 && bytes[1] == 'P';
+                // 带扩展名保存临时文件，结果照片访问地址按扩展名返回正确的 Content-Type
+                String key = "checked/" + recordId + (png ? ".png" : ".jpg");
+                try {
+                    storage.put(key, bytes, contentTypeOf(bytes));
+                } catch (Exception e) {
+                    log.warn("保存试穿结果临时文件失败 recordId={}: {}", recordId, e.getMessage());
+                    return false;
+                }
+                int rows = tryOnRecordMapper.transitionWithTempKey(recordId, STATUS_WAIT_SAVE, STATUS_WAIT_SAVE, key,
+                        null, null);
+                if (rows == 0) {
+                    TryOnRecord latest = tryOnRecordMapper.selectById(recordId);
+                    if (latest != null) {
+                        copyState(latest, rec);
+                    }
+                    return false;
+                }
+                current.setTempKey(key);
+                tempKey = key;
             }
-            String key = "checked/" + rec.getRecordId();
             try {
-                storage.put(key, bytes, contentTypeOf(bytes));
+                int photoId = clothingClient.registerResult(current.getRequestId(), tempKey);
+                LocalDateTime completedAt = now();
+                int rows = tryOnRecordMapper.transitionWithResult(recordId, STATUS_WAIT_SAVE, STATUS_SUCCESS, photoId,
+                        completedAt);
+                if (rows > 0) {
+                    current.setStatus(STATUS_SUCCESS);
+                    current.setResultPhotoId(photoId);
+                    current.setTempKey(null);
+                    current.setErrorCode(null);
+                    current.setCompletedAt(completedAt);
+                    pendingResultUrls.remove(recordId);
+                    copyState(current, rec);
+                    log.info("试穿成功 recordId={} resultPhotoId={}", recordId, photoId);
+                    return true;
+                }
+                TryOnRecord latest = tryOnRecordMapper.selectById(recordId);
+                if (latest != null) {
+                    copyState(latest, rec);
+                    return STATUS_SUCCESS.equals(latest.getStatus());
+                }
+                return false;
             } catch (Exception e) {
-                log.warn("保存试穿结果临时文件失败 recordId={}: {}", rec.getRecordId(), e.getMessage());
+                log.warn("登记试穿结果图失败 recordId={}: {}", recordId, e.getMessage());
                 return false;
             }
-            tryOnRecordMapper.transitionWithTempKey(rec.getRecordId(), STATUS_WAIT_SAVE, STATUS_WAIT_SAVE, key, null, null);
-            rec.setTempKey(key);
-            tempKey = key;
         }
-        try {
-            int photoId = clothingClient.registerResult(rec.getRequestId(), tempKey);
-            LocalDateTime completedAt = now();
-            int rows = tryOnRecordMapper.transitionWithResult(rec.getRecordId(), STATUS_WAIT_SAVE, STATUS_SUCCESS,
-                    photoId, completedAt);
-            if (rows > 0) {
-                rec.setStatus(STATUS_SUCCESS);
-                rec.setResultPhotoId(photoId);
-                rec.setTempKey(null);
-                rec.setErrorCode(null);
-                rec.setCompletedAt(completedAt);
-                log.info("试穿成功 recordId={} resultPhotoId={}", rec.getRecordId(), photoId);
-                return true;
-            }
-            return false;
-        } catch (Exception e) {
-            log.warn("登记试穿结果图失败 recordId={}: {}", rec.getRecordId(), e.getMessage());
-            return false;
-        }
+    }
+
+    private static void copyState(TryOnRecord from, TryOnRecord to) {
+        to.setStatus(from.getStatus());
+        to.setTempKey(from.getTempKey());
+        to.setResultPhotoId(from.getResultPhotoId());
+        to.setErrorCode(from.getErrorCode());
+        to.setCompletedAt(from.getCompletedAt());
     }
 
     private byte[] fetchResultBytes(TryOnRecord rec, String resultUrl) {
         if (resultUrl == null || resultUrl.isBlank()) {
             throw new IllegalStateException("结果地址为空");
+        }
+        if (resultUrl.startsWith("stub://invalid/")) {
+            // 开发联调：模拟上游返回无法解析的结果内容（触发结果拒绝）
+            return "not-an-image".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+        if (resultUrl.startsWith("stub://flaky/")) {
+            // 开发联调：模拟结果转存前两次失败（保留待保存，重试原结果），第三次成功
+            int attempt = flakyStubAttempts.merge(resultUrl, 1, Integer::sum);
+            if (attempt <= 2) {
+                throw new IllegalStateException("模拟结果下载失败 attempt=" + attempt);
+            }
         }
         if (resultUrl.startsWith("stub://")) {
             SnapshotData snap = parseSnapshot(rec);
