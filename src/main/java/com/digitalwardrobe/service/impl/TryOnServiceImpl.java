@@ -69,12 +69,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -100,6 +102,8 @@ public class TryOnServiceImpl implements TryOnService {
     private static final String CODE_TRYON_BUSY = "TRYON_BUSY";
     private static final String CODE_RESULT_INVALID = "RESULT_INVALID";
     private static final int WORKER_THREADS = 4;
+    /** 后台生成队列容量：线程与排队都满时直接置为已失败（TRYON_BUSY），避免任务无限堆积。 */
+    private static final int WORKER_QUEUE_CAPACITY = 16;
     private static final int SAVE_LOCK_STRIPES = 32;
 
     private static final String STATUS_PENDING_SUBMIT = "待提交";
@@ -155,11 +159,12 @@ public class TryOnServiceImpl implements TryOnService {
         factory.setReadTimeout(Duration.ofSeconds(15));
         this.downloadClient = RestClient.builder().requestFactory(factory).build();
         AtomicInteger workerSeq = new AtomicInteger();
-        this.tryOnExecutor = Executors.newFixedThreadPool(WORKER_THREADS, r -> {
+        this.tryOnExecutor = new ThreadPoolExecutor(WORKER_THREADS, WORKER_THREADS, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(WORKER_QUEUE_CAPACITY), r -> {
             Thread t = new Thread(r, "tryon-worker-" + workerSeq.incrementAndGet());
             t.setDaemon(true);
             return t;
-        });
+        }, new ThreadPoolExecutor.AbortPolicy());
         this.tryOnTimeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "tryon-timeout");
             t.setDaemon(true);
