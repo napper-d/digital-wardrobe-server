@@ -337,9 +337,23 @@ public class UserServiceImpl implements UserService {
         if (changed) {
             pref.setSource("user");
             pref.setUpdatedAt(LocalDateTime.now());
-            preferenceMapper.updateById(pref);
+            persistPreference(pref);
         }
         return toPreferenceVO(pref);
+    }
+
+    /**
+     * 显式更新可空字段：MyBatis-Plus updateById 默认忽略 null 字段，
+     * 直接传实体会导致 defaultCityId/defaultOccasion 无法清空。
+     */
+    private void persistPreference(UserPreference pref) {
+        preferenceMapper.update(null, Wrappers.<UserPreference>lambdaUpdate()
+                .eq(UserPreference::getPreferenceId, pref.getPreferenceId())
+                .set(UserPreference::getDefaultCityId, pref.getDefaultCityId())
+                .set(UserPreference::getDefaultOccasion, pref.getDefaultOccasion())
+                .set(UserPreference::getTemperatureUnit, pref.getTemperatureUnit())
+                .set(UserPreference::getSource, pref.getSource())
+                .set(UserPreference::getUpdatedAt, pref.getUpdatedAt()));
     }
 
     @Override
@@ -353,7 +367,7 @@ public class UserServiceImpl implements UserService {
         pref.setTemperatureUnit(DEFAULT_UNIT);
         pref.setSource("default");
         pref.setUpdatedAt(LocalDateTime.now());
-        preferenceMapper.updateById(pref);
+        persistPreference(pref);
         return toPreferenceVO(pref);
     }
 
