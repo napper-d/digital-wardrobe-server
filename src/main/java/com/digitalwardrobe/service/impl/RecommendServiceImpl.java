@@ -104,6 +104,8 @@ public class RecommendServiceImpl implements RecommendService {
     private static final String STATUS_INVALID = "已失效";
     private static final Set<String> NEUTRAL_COLORS = Set.of("黑色", "白色", "米色", "浅米色", "灰色", "卡其色", "藏青");
     private static final Set<String> SATURATED_COLORS = Set.of("红色", "橙色", "黄色", "粉色", "紫色", "绿色", "薄荷绿", "蓝色", "浅蓝", "花色");
+    private static final List<String> REQUIRED_CATEGORIES = List.of("上装", "下装", "鞋履");
+    private static final List<String> ALL_CATEGORIES = List.of("外套", "上装", "下装", "鞋履");
     private static final int SLOT_CAP = 14;
 
     private final RecommendationMapper recommendationMapper;
@@ -217,8 +219,7 @@ public class RecommendServiceImpl implements RecommendService {
         EngineContext ctx = buildContext(userId, weather, occasion);
         Combo best = chooseBest(ctx, Set.of());
         if (best == null) {
-            throw new BizException(ErrorCode.INPUT_INVALID,
-                    "衣橱中暂无符合当前天气和场合的完整搭配，请补充衣物或调整条件", ErrorCode.field("wardrobe"));
+            throw wardrobeUnavailable(userId, weather, occasion, ctx);
         }
         LocalDateTime now = LocalDateTime.now().withNano(0);
         Recommendation rec = new Recommendation();
@@ -1454,6 +1455,147 @@ public class RecommendServiceImpl implements RecommendService {
             return newLabel + "适合当天气温，其余衣物保持不变。";
         }
         return newLabel + "与" + other + "适合当天气温，其余衣物保持不变。";
+    }
+
+    /**
+     * 无法生成推荐时区分两类缺失：
+     * 1. 必然无法推荐的结构性缺失（完全没有上装/下装/鞋履）——提示去衣橱补充；
+     * 2. 结构完整但当前天气/场合下没有合适单品——在推荐页说明筛选结果。
+     */
+    private BizException wardrobeUnavailable(int userId, Weather weather, String occasion, EngineContext ctx) {
+        Map<Integer, TagOption> tags = ctx.tags;
+        List<ClothingItem> ownedItems = clothingItemMapper.selectList(Wrappers.<ClothingItem>lambdaQuery()
+                .eq(ClothingItem::getOwnerId, userId).eq(ClothingItem::getStatus, Constants.ITEM_STATUS_NORMAL));
+        Map<String, Integer> ownedCounts = new LinkedHashMap<>();
+        for (String c : ALL_CATEGORIES) {
+            ownedCounts.put(c, 0);
+        }
+        for (ClothingItem ci : ownedItems) {
+            TagOption cat = tags.get(ci.getCategory());
+            if (cat != null && ownedCounts.containsKey(cat.getValue())) {
+                ownedCounts.merge(cat.getValue(), 1, Integer::sum);
+            }
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("field", "wardrobe");
+        data.put("ownedCounts", ownedCounts);
+        List<String> missing = new ArrayList<>();
+        for (String c : REQUIRED_CATEGORIES) {
+            if (ownedCounts.getOrDefault(c, 0) == 0) {
+                missing.add(c);
+            }
+        }
+        if (!missing.isEmpty()) {
+            data.put("reason", "WARDROBE_INCOMPLETE");
+            data.put("missingCategories", missing);
+            String msg = "衣橱中还缺" + String.join("、", missing)
+                    + "。一套完整搭配需要上装、下装和鞋履，请先到衣橱补充。";
+            return new BizException(ErrorCode.INPUT_INVALID, msg, data);
+        }
+        List<String> unavailable = new ArrayList<>();
+        for (String c : REQUIRED_CATEGORIES) {
+            if (ctx.byCategory.getOrDefault(c, List.of()).isEmpty()) {
+                unavailable.add(c);
+            }
+        }
+        String season = seasonLabel(ctx.temp);
+        data.put("season", season);
+        data.put("minTempC", normalizeTemp(weather.getMinTempC()));
+        data.put("occasion", occasion);
+        if (!unavailable.isEmpty()) {
+            data.put("reason", "NO_MATCHING_ITEMS");
+            data.put("unavailableCategories", unavailable);
+            List<String> details = new ArrayList<>();
+            for (ClothingItem ci : ownedItems) {
+                TagOption cat = tags.get(ci.getCategory());
+                TagOption sub = tags.get(ci.getSubcategory());
+                if (cat == null || sub == null || !unavailable.contains(cat.getValue())) {
+                    continue;
+                }
+                TagOption color = tags.get(ci.getPrimaryColor());
+                String label = (color == null ? "" : color.getValue()) + sub.getValue();
+                String why = filterReason(ci, cat.getValue(), sub.getValue(), ctx);
+                if (why != null) {
+                    details.add(label + "（" + why + "）");
+                }
+            }
+            StringBuilder msg = new StringBuilder("当前最低气温 ").append(plain(weather.getMinTempC()))
+                    .append(" ℃（按").append(season).append("筛选），没有适合当前天气和")
+                    .append(occasion == null ? "当前场合" : occasion + "场合").append("的")
+                    .append(String.join("、", unavailable)).append("。");
+            if (!details.isEmpty()) {
+                msg.append(String.join("、", details)).append("不符合当前条件。");
+            }
+            msg.append("请补充适合").append(season).append("的").append(String.join("、", unavailable))
+                    .append("，或调整天气或场合。");
+            return new BizException(ErrorCode.INPUT_INVALID, msg.toString(), data);
+        }
+        data.put("reason", "ALL_COMBINATIONS_REJECTED");
+        return new BizException(ErrorCode.INPUT_INVALID,
+                "符合当前天气和场合的搭配都已被你拒绝，请到反馈管理中撤销后再试。", data);
+    }
+
+    private static String filterReason(ClothingItem ci, String category, String sub, EngineContext ctx) {
+        if (ctx.excluded.contains(ci.getItemId())) {
+            return "已被排除";
+        }
+        int mask = ci.getSeasonMask() == null ? 0 : ci.getSeasonMask();
+        if ((mask & seasonMaskForTemp(ctx.temp)) == 0) {
+            return "仅适合" + seasonsLabel(mask);
+        }
+        if (!tempAllowed(sub, ctx.temp)) {
+            double[] r = tempRange(sub);
+            if (r[0] > -100 && r[1] < 100) {
+                return "适用 " + boundText(r[0]) + "~" + boundText(r[1]) + " ℃";
+            }
+            if (r[0] > -100) {
+                return "适用 " + boundText(r[0]) + " ℃以上";
+            }
+            if (r[1] < 100) {
+                return "适用 " + boundText(r[1]) + " ℃以下";
+            }
+        }
+        if (!occasionOk(category, sub, ctx.occasion)) {
+            return "不适合" + ctx.occasion + "场合";
+        }
+        return null;
+    }
+
+    private static String seasonLabel(double temp) {
+        if (temp >= 26) {
+            return "夏季";
+        }
+        if (temp >= 18) {
+            return "春夏秋";
+        }
+        if (temp >= 10) {
+            return "春秋冬";
+        }
+        return "冬季";
+    }
+
+    private static String seasonsLabel(int mask) {
+        if (mask == 0) {
+            return "未填写季节";
+        }
+        StringBuilder sb = new StringBuilder();
+        if ((mask & 1) != 0) {
+            sb.append("春");
+        }
+        if ((mask & 2) != 0) {
+            sb.append("夏");
+        }
+        if ((mask & 4) != 0) {
+            sb.append("秋");
+        }
+        if ((mask & 8) != 0) {
+            sb.append("冬");
+        }
+        return sb.toString();
+    }
+
+    private static String boundText(double v) {
+        return new BigDecimal(String.valueOf(v)).stripTrailingZeros().toPlainString();
     }
 
     // ==================== 转换与辅助 ====================
