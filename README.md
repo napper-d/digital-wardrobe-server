@@ -22,7 +22,7 @@ src/main/resources/
 
 ## 数据库初始化
 
-- 方式一：`docker compose up -d mysql`，挂载 `src/main/resources/db` 自动执行建表与种子数据（56 个标签、16 个城市、认证方式）。
+- 方式一：`docker compose up -d mysql`，挂载 `src/main/resources/db` 自动执行建表与种子数据（10 个品类、91 个子类共 101 个标签，18 个颜色，4 个季节，16 个城市与认证方式）。新增的 `03-upgrade-tags-10-categories.sql` 可对已有旧字典的库重复执行：按名称把旧子类映射到新品类/子类、清理旧子类、迁移搭配部位并刷新历史推荐单品名称。
 - 方式二：已有 MySQL 8 实例时，按文件名顺序执行 `src/main/resources/db/*.sql`。
 - 默认库名 `digital_wardrobe`，连接参数可用 `DB_HOST / DB_PORT / DB_NAME / DB_USERNAME / DB_PASSWORD` 覆盖。
 
@@ -91,5 +91,6 @@ docker run -p 8080:8080 --env-file .env digital-wardrobe-server
 
 ## 测试
 
-- 单元测试（识别结果解析与标签字典映射、试穿本地任务号与错误码映射）：`mvn -s maven-settings.xml test`（12 项）。
+- 单元测试（识别结果解析与标签字典映射、试穿本地任务号与错误码映射）：`mvn -s maven-settings.xml test`（14 项）。
+- 推荐规则：按 10 个品类枚举「上装 + 裤装/裙装 + 鞋履」与「连体装 + 鞋履」两类基本组合，低温（`temp < 18`）外套可选、`temp < 10` 有外套时必选；失败响应 `data.field="wardrobe"`，`data.reason` 为 `WARDROBE_INCOMPLETE` / `NO_MATCHING_ITEMS` / `ALL_COMBINATIONS_REJECTED`，并附带 `ownedCounts`、`missingCategories`、`unavailableCategories`、`season`、`minTempC`、`occasion`。
 - 开发期端到端冒烟脚本位于 `C:\Users\duby0\AppData\Local\Temp\opencode\smoke.py`（模拟模式 83 项检查）、`tryon_planA_test.py`（试穿方案 A 状态机 17 项：额度不足、生成失败、结果拒绝、待保存重试、25 秒状态待确认与迟到回填）、`tryon_busy_test.py`（后台队列占满降级 6 项）与 `real_test.py`（真实天气/登录路径核验），不属于工程源码。

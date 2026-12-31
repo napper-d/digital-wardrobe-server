@@ -36,6 +36,24 @@ public final class Constants {
     public static final int ITEM_STATUS_DELETED = 3;
     public static final Map<Integer, String> ITEM_STATUS_NAMES = Map.of(1, "正常", 2, "待删除", 3, "已删除");
 
+    // 品类（与 02-data.sql 及《需求规约》2.3 一致：九个大类加“其他”）
+    public static final String CAT_TOP = "上装";
+    public static final String CAT_COAT = "外套";
+    public static final String CAT_PANTS = "裤装";
+    public static final String CAT_SKIRT = "裙装";
+    public static final String CAT_DRESS = "连体装";
+    public static final String CAT_SET = "套装与专用服装";
+    public static final String CAT_LOUNGEWEAR = "家居服";
+    public static final String CAT_SHOES = "鞋履";
+    public static final String CAT_ACCESSORY = "配饰";
+    public static final String CAT_OTHER = "其他";
+    public static final java.util.List<String> ALL_CATEGORIES = java.util.List.of(
+            CAT_TOP, CAT_COAT, CAT_PANTS, CAT_SKIRT, CAT_DRESS, CAT_SET, CAT_LOUNGEWEAR, CAT_SHOES,
+            CAT_ACCESSORY, CAT_OTHER);
+    public static final java.util.List<String> CORE_CATEGORIES = java.util.List.of(
+            CAT_COAT, CAT_TOP, CAT_PANTS, CAT_SKIRT, CAT_DRESS, CAT_SHOES);
+    public static final java.util.List<String> BOTTOM_CATEGORIES = java.util.List.of(CAT_PANTS, CAT_SKIRT);
+
     // 标签维度
     public static final int DIM_CATEGORY = 1;
     public static final int DIM_SUBCATEGORY = 2;

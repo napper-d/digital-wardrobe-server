@@ -86,7 +86,7 @@ import java.util.stream.Collectors;
  * 搭配推荐子系统业务实现（对应详细设计 4.3.7 RecommendServiceImpl）。
  * <p>
  * 规则推荐引擎：按天气（气温分档、季节、天气现象）、场合、有效反馈规则，从本人可用衣物中枚举
- * “上装 + 下装 + 鞋履（低温时加外套）”的完整组合，按匹配度与色彩协调度打分选出最优组合。
+ * “上装 + 裤装/裙装 + 鞋履”或“连体装 + 鞋履”（低温时加外套）的完整组合，按匹配度与色彩协调度打分选出最优组合。
  */
 @Service
 public class RecommendServiceImpl implements RecommendService {
@@ -104,8 +104,9 @@ public class RecommendServiceImpl implements RecommendService {
     private static final String STATUS_INVALID = "已失效";
     private static final Set<String> NEUTRAL_COLORS = Set.of("黑色", "白色", "米色", "浅米色", "灰色", "卡其色", "藏青");
     private static final Set<String> SATURATED_COLORS = Set.of("红色", "橙色", "黄色", "粉色", "紫色", "绿色", "薄荷绿", "蓝色", "浅蓝", "花色");
-    private static final List<String> REQUIRED_CATEGORIES = List.of("上装", "下装", "鞋履");
-    private static final List<String> ALL_CATEGORIES = List.of("外套", "上装", "下装", "鞋履");
+    private static final List<String> CORE_CATEGORIES = Constants.CORE_CATEGORIES;
+    private static final List<String> ALL_CATEGORIES = Constants.ALL_CATEGORIES;
+    private static final List<String> BOTTOM_CATEGORIES = Constants.BOTTOM_CATEGORIES;
     private static final int SLOT_CAP = 14;
 
     private final RecommendationMapper recommendationMapper;
@@ -594,22 +595,23 @@ public class RecommendServiceImpl implements RecommendService {
     }
 
     private static Combo comboFromInfos(List<ItemInfo> infos) {
-        ItemInfo coat = null, top = null, bottom = null, shoes = null;
+        ItemInfo coat = null, top = null, bottom = null, dress = null, shoes = null;
         for (ItemInfo i : infos) {
             switch (i.category()) {
-                case "外套" -> coat = i;
-                case "上装" -> top = i;
-                case "下装" -> bottom = i;
-                case "鞋履" -> shoes = i;
+                case Constants.CAT_COAT -> coat = i;
+                case Constants.CAT_TOP -> top = i;
+                case Constants.CAT_PANTS, Constants.CAT_SKIRT -> bottom = i;
+                case Constants.CAT_DRESS -> dress = i;
+                case Constants.CAT_SHOES -> shoes = i;
                 default -> {
                 }
             }
         }
-        return new Combo(coat, top, bottom, shoes);
+        return new Combo(coat, top, bottom, dress, shoes);
     }
 
     private static boolean comboComplete(Combo c) {
-        return c.top() != null && c.bottom() != null && c.shoes() != null;
+        return c != null && c.basic();
     }
 
     // ==================== （5）拒绝整套推荐 ====================
@@ -1066,11 +1068,14 @@ public class RecommendServiceImpl implements RecommendService {
         }
     }
 
-    private record Combo(ItemInfo coat, ItemInfo top, ItemInfo bottom, ItemInfo shoes) {
+    private record Combo(ItemInfo coat, ItemInfo top, ItemInfo bottom, ItemInfo dress, ItemInfo shoes) {
         List<ItemInfo> items() {
-            List<ItemInfo> list = new ArrayList<>(4);
+            List<ItemInfo> list = new ArrayList<>(5);
             if (coat != null) {
                 list.add(coat);
+            }
+            if (dress != null) {
+                list.add(dress);
             }
             if (top != null) {
                 list.add(top);
@@ -1082,6 +1087,13 @@ public class RecommendServiceImpl implements RecommendService {
                 list.add(shoes);
             }
             return list;
+        }
+
+        /** 基本搭配结构：上装 + 裤装/裙装 + 鞋履，或连体装 + 鞋履；外套为可选叠加。 */
+        boolean basic() {
+            boolean separates = top != null && bottom != null && dress == null;
+            boolean onePiece = dress != null && top == null && bottom == null;
+            return (separates || onePiece) && shoes != null;
         }
 
         String key() {
@@ -1126,7 +1138,7 @@ public class RecommendServiceImpl implements RecommendService {
         double temp = weather.getMinTempC() == null ? 20.0 : weather.getMinTempC().doubleValue();
         int seasonMask = seasonMaskForTemp(temp);
         Map<String, List<ItemInfo>> byCategory = new HashMap<>();
-        for (String c : List.of("外套", "上装", "下装", "鞋履")) {
+        for (String c : CORE_CATEGORIES) {
             byCategory.put(c, new ArrayList<>());
         }
         for (ClothingItem ci : items) {
@@ -1188,19 +1200,22 @@ public class RecommendServiceImpl implements RecommendService {
 
     private static double[] tempRange(String sub) {
         return switch (sub) {
-            case "羽绒服" -> new double[]{-100, 12};
-            case "大衣" -> new double[]{-100, 16};
-            case "毛衣" -> new double[]{-100, 18};
-            case "卫衣" -> new double[]{-100, 24};
-            case "靴子" -> new double[]{-100, 22};
+            case "羽绒服", "羽绒马甲" -> new double[]{-100, 12};
+            case "棉服", "保暖外套" -> new double[]{-100, 14};
+            case "雪地靴" -> new double[]{-100, 15};
+            case "呢大衣" -> new double[]{-100, 16};
+            case "毛衣", "抓绒外套" -> new double[]{-100, 18};
+            case "短靴", "长靴" -> new double[]{-100, 22};
+            case "卫衣", "连帽卫衣", "针织开衫" -> new double[]{-100, 24};
             case "风衣" -> new double[]{-100, 25};
-            case "夹克" -> new double[]{-100, 26};
-            case "衬衫" -> new double[]{10, 100};
-            case "T恤" -> new double[]{20, 100};
-            case "背心" -> new double[]{24, 100};
-            case "短裤" -> new double[]{22, 100};
-            case "凉鞋" -> new double[]{22, 100};
-            case "半身裙" -> new double[]{18, 100};
+            case "夹克", "牛仔外套", "皮衣", "棒球服", "飞行夹克", "冲锋衣", "运动外套", "雨衣", "马甲" ->
+                    new double[]{-100, 26};
+            case "衬衣", "针织连衣裙", "衬衣裙", "背带裙", "连体裤" -> new double[]{10, 100};
+            case "T恤", "雪纺衫", "连衣裙" -> new double[]{20, 100};
+            case "背心", "吊带衫", "吊带连衣裙" -> new double[]{24, 100};
+            case "短裤", "牛仔短裤", "运动短裤", "西装短裤", "短裙", "连体短裤", "凉鞋", "拖鞋" ->
+                    new double[]{22, 100};
+            case "半身裙", "百褶裙", "牛仔裙", "A字裙", "长裙" -> new double[]{18, 100};
             default -> new double[]{-100, 100};
         };
     }
@@ -1216,23 +1231,32 @@ public class RecommendServiceImpl implements RecommendService {
         }
         return switch (occasion) {
             case "运动" -> switch (category) {
-                case "上装" -> Set.of("T恤", "卫衣", "背心").contains(sub);
-                case "下装" -> Set.of("短裤", "长裤", "休闲裤", "阔腿裤", "牛仔裤", "直筒牛仔裤").contains(sub);
-                case "鞋履" -> Set.of("运动鞋", "板鞋", "帆布鞋").contains(sub);
-                case "外套" -> Set.of("夹克", "羽绒服").contains(sub);
+                case "上装" -> Set.of("T恤", "Polo衫", "卫衣", "连帽卫衣", "背心", "打底衫").contains(sub);
+                case "裤装" -> Set.of("运动裤", "卫裤", "束脚裤", "短裤", "运动短裤", "休闲裤", "工装裤",
+                        "牛仔裤", "骑行裤", "瑜伽裤", "打底裤").contains(sub);
+                case "裙装" -> Set.of("短裙", "半身裙").contains(sub);
+                case "连体装" -> Set.of("连体裤", "连体短裤").contains(sub);
+                case "鞋履" -> Set.of("运动鞋", "跑鞋", "板鞋", "帆布鞋").contains(sub);
+                case "外套" -> Set.of("夹克", "羽绒服", "棒球服", "飞行夹克", "运动外套", "冲锋衣", "抓绒外套",
+                        "羽绒马甲").contains(sub);
                 default -> true;
             };
             case "正式" -> switch (category) {
-                case "上装" -> Set.of("衬衫", "毛衣", "针织衫").contains(sub);
-                case "下装" -> Set.of("西裤", "长裤", "半身裙").contains(sub);
-                case "鞋履" -> Set.of("皮鞋", "靴子").contains(sub);
-                case "外套" -> Set.of("西装外套", "大衣").contains(sub);
+                case "上装" -> Set.of("衬衣", "毛衣", "针织衫", "针织开衫", "Polo衫", "打底衫").contains(sub);
+                case "裤装" -> Set.of("西裤", "西装短裤", "休闲裤").contains(sub);
+                case "裙装" -> Set.of("半身裙", "百褶裙", "A字裙", "长裙", "牛仔裙").contains(sub);
+                case "连体装" -> Set.of("连衣裙", "针织连衣裙", "衬衣裙").contains(sub);
+                case "鞋履" -> Set.of("皮鞋", "乐福鞋", "高跟鞋", "短靴", "长靴").contains(sub);
+                case "外套" -> Set.of("西装外套", "呢大衣", "风衣").contains(sub);
                 default -> true;
             };
             case "通勤" -> switch (category) {
-                case "上装" -> !"背心".equals(sub);
-                case "下装" -> !"短裤".equals(sub);
-                case "鞋履" -> !"凉鞋".equals(sub);
+                case "上装" -> !Set.of("背心", "吊带衫").contains(sub);
+                case "裤装" -> !Set.of("短裤", "牛仔短裤", "运动短裤", "西装短裤", "骑行裤", "瑜伽裤",
+                        "打底裤").contains(sub);
+                case "裙装" -> !"短裙".equals(sub);
+                case "连体装" -> !Set.of("连体短裤", "吊带连衣裙").contains(sub);
+                case "鞋履" -> !Set.of("凉鞋", "拖鞋").contains(sub);
                 default -> true;
             };
             default -> true;
@@ -1242,7 +1266,8 @@ public class RecommendServiceImpl implements RecommendService {
     private static double itemScore(ItemInfo it, double temp, String occasion) {
         double s = 0;
         String sub = it.sub();
-        if (Set.of("短裤", "T恤", "背心", "凉鞋", "半身裙").contains(sub)) {
+        if (Set.of("短裤", "牛仔短裤", "运动短裤", "西装短裤", "T恤", "背心", "吊带衫", "雪纺衫", "凉鞋", "拖鞋",
+                "半身裙", "短裙", "连衣裙", "吊带连衣裙", "连体短裤").contains(sub)) {
             if (temp >= 26) {
                 s += 2;
             } else if (temp >= 22) {
@@ -1250,7 +1275,13 @@ public class RecommendServiceImpl implements RecommendService {
             }
         } else if ("羽绒服".equals(sub)) {
             s += temp < 5 ? 3 : (temp < 10 ? 2 : 1);
-        } else if ("大衣".equals(sub)) {
+        } else if (Set.of("棉服", "羽绒马甲").contains(sub)) {
+            if (temp < 5) {
+                s += 2;
+            } else if (temp < 10) {
+                s += 1;
+            }
+        } else if ("呢大衣".equals(sub)) {
             if (temp < 10) {
                 s += 2;
             } else if (temp < 14) {
@@ -1262,7 +1293,7 @@ public class RecommendServiceImpl implements RecommendService {
             } else if (temp < 16) {
                 s += 1;
             }
-        } else if ("卫衣".equals(sub)) {
+        } else if (Set.of("卫衣", "连帽卫衣").contains(sub)) {
             if (temp < 18) {
                 s += 2;
             } else if (temp < 22) {
@@ -1272,15 +1303,15 @@ public class RecommendServiceImpl implements RecommendService {
             if (temp >= 10 && temp <= 20) {
                 s += 2;
             }
-        } else if ("夹克".equals(sub)) {
+        } else if (Set.of("夹克", "牛仔外套").contains(sub)) {
             if (temp >= 8 && temp <= 20) {
                 s += 1;
             }
-        } else if ("靴子".equals(sub)) {
+        } else if (Set.of("短靴", "长靴", "雪地靴").contains(sub)) {
             if (temp < 12) {
                 s += 1;
             }
-        } else if ("衬衫".equals(sub) || "针织衫".equals(sub)) {
+        } else if (Set.of("衬衣", "针织衫", "针织开衫").contains(sub)) {
             if (temp >= 14 && temp <= 26) {
                 s += 1;
             }
@@ -1290,10 +1321,11 @@ public class RecommendServiceImpl implements RecommendService {
                 case "运动" -> {
                     if ("运动鞋".equals(sub)) {
                         s += 3;
-                    } else if ("板鞋".equals(sub) || "帆布鞋".equals(sub)) {
+                    } else if (Set.of("跑鞋", "板鞋", "帆布鞋").contains(sub)) {
                         s += 2;
                     }
-                    if ("卫衣".equals(sub) || "T恤".equals(sub) || "短裤".equals(sub)) {
+                    if (Set.of("卫衣", "连帽卫衣", "T恤", "运动裤", "卫裤", "运动短裤", "运动套装", "运动外套",
+                            "棒球服", "冲锋衣", "瑜伽裤").contains(sub)) {
                         s += 1;
                     }
                 }
@@ -1302,14 +1334,16 @@ public class RecommendServiceImpl implements RecommendService {
                         s += 2;
                     } else if ("西装外套".equals(sub)) {
                         s += 3;
-                    } else if ("衬衫".equals(sub) || "西裤".equals(sub)) {
+                    } else if (Set.of("衬衣", "西裤").contains(sub)) {
                         s += 2;
-                    } else if (Set.of("半身裙", "毛衣", "针织衫", "大衣").contains(sub)) {
+                    } else if (Set.of("半身裙", "百褶裙", "A字裙", "长裙", "连衣裙", "毛衣", "针织衫", "呢大衣",
+                            "西装套装", "高跟鞋", "乐福鞋", "西装短裤").contains(sub)) {
                         s += 1;
                     }
                 }
                 case "通勤" -> {
-                    if (Set.of("衬衫", "针织衫", "西裤", "皮鞋", "西装外套", "风衣", "大衣").contains(sub)) {
+                    if (Set.of("衬衣", "针织衫", "针织开衫", "西裤", "皮鞋", "乐福鞋", "西装外套", "风衣", "呢大衣",
+                            "半身裙", "阔腿裤").contains(sub)) {
                         s += 1;
                     }
                 }
@@ -1346,63 +1380,69 @@ public class RecommendServiceImpl implements RecommendService {
     }
 
     private Combo chooseBest(EngineContext ctx, Set<String> excludeKeys) {
-        List<ItemInfo> tops = ctx.byCategory.get("上装");
-        List<ItemInfo> bottoms = ctx.byCategory.get("下装");
-        List<ItemInfo> shoes = ctx.byCategory.get("鞋履");
-        List<ItemInfo> coats = ctx.byCategory.get("外套");
-        if (tops.isEmpty() || bottoms.isEmpty() || shoes.isEmpty()) {
+        List<ItemInfo> tops = ctx.byCategory.getOrDefault("上装", List.of());
+        List<ItemInfo> shoes = ctx.byCategory.getOrDefault("鞋履", List.of());
+        List<ItemInfo> coats = ctx.byCategory.getOrDefault("外套", List.of());
+        List<ItemInfo> bottoms = new ArrayList<>();
+        for (String c : BOTTOM_CATEGORIES) {
+            bottoms.addAll(ctx.byCategory.getOrDefault(c, List.of()));
+        }
+        List<ItemInfo> dresses = ctx.byCategory.getOrDefault("连体装", List.of());
+        if (shoes.isEmpty()) {
+            return null;
+        }
+        boolean hasSeparates = !tops.isEmpty() && !bottoms.isEmpty();
+        boolean hasOnePiece = !dresses.isEmpty();
+        if (!hasSeparates && !hasOnePiece) {
             return null;
         }
         boolean coatAllowed = ctx.temp < 18 && !coats.isEmpty();
         boolean coatRequired = ctx.temp < 10 && !coats.isEmpty();
+        List<ItemInfo> coatOptions = new ArrayList<>();
+        if (!coatAllowed || !coatRequired) {
+            coatOptions.add(null);
+        }
+        if (coatAllowed) {
+            coatOptions.addAll(coats);
+        }
         Combo best = null;
         double bestScore = Double.NEGATIVE_INFINITY;
         String bestKey = null;
-        for (ItemInfo top : tops) {
-            for (ItemInfo bottom : bottoms) {
-                for (ItemInfo shoe : shoes) {
-                    if (!coatAllowed) {
-                        Combo c = new Combo(null, top, bottom, shoe);
-                        if (acceptCombo(c, ctx, excludeKeys)) {
+        if (hasSeparates) {
+            for (ItemInfo top : tops) {
+                for (ItemInfo bottom : bottoms) {
+                    for (ItemInfo shoe : shoes) {
+                        for (ItemInfo coat : coatOptions) {
+                            Combo c = new Combo(coat, top, bottom, null, shoe);
+                            if (!acceptCombo(c, ctx, excludeKeys)) {
+                                continue;
+                            }
                             double sc = comboScore(c, ctx);
-                            if (best == null || sc > bestScore || (sc == bestScore && c.key().compareTo(bestKey) < 0)) {
+                            String key = c.key();
+                            if (best == null || sc > bestScore || (sc == bestScore && key.compareTo(bestKey) < 0)) {
                                 best = c;
                                 bestScore = sc;
-                                bestKey = c.key();
+                                bestKey = key;
                             }
                         }
-                    } else if (coatRequired) {
-                        for (ItemInfo coat : coats) {
-                            Combo c = new Combo(coat, top, bottom, shoe);
-                            if (acceptCombo(c, ctx, excludeKeys)) {
-                                double sc = comboScore(c, ctx);
-                                if (best == null || sc > bestScore || (sc == bestScore && c.key().compareTo(bestKey) < 0)) {
-                                    best = c;
-                                    bestScore = sc;
-                                    bestKey = c.key();
-                                }
-                            }
+                    }
+                }
+            }
+        }
+        if (hasOnePiece) {
+            for (ItemInfo dress : dresses) {
+                for (ItemInfo shoe : shoes) {
+                    for (ItemInfo coat : coatOptions) {
+                        Combo c = new Combo(coat, null, null, dress, shoe);
+                        if (!acceptCombo(c, ctx, excludeKeys)) {
+                            continue;
                         }
-                    } else {
-                        Combo c0 = new Combo(null, top, bottom, shoe);
-                        if (acceptCombo(c0, ctx, excludeKeys)) {
-                            double sc = comboScore(c0, ctx);
-                            if (best == null || sc > bestScore || (sc == bestScore && c0.key().compareTo(bestKey) < 0)) {
-                                best = c0;
-                                bestScore = sc;
-                                bestKey = c0.key();
-                            }
-                        }
-                        for (ItemInfo coat : coats) {
-                            Combo c = new Combo(coat, top, bottom, shoe);
-                            if (acceptCombo(c, ctx, excludeKeys)) {
-                                double sc = comboScore(c, ctx);
-                                if (best == null || sc > bestScore || (sc == bestScore && c.key().compareTo(bestKey) < 0)) {
-                                    best = c;
-                                    bestScore = sc;
-                                    bestKey = c.key();
-                                }
-                            }
+                        double sc = comboScore(c, ctx);
+                        String key = c.key();
+                        if (best == null || sc > bestScore || (sc == bestScore && key.compareTo(bestKey) < 0)) {
+                            best = c;
+                            bestScore = sc;
+                            bestKey = key;
                         }
                     }
                 }
@@ -1443,31 +1483,45 @@ public class RecommendServiceImpl implements RecommendService {
         if (c.coat() != null) {
             sb.append(c.coat().label()).append("叠穿");
         }
-        sb.append(c.top().label()).append("配").append(c.bottom().label()).append("和").append(c.shoes().label())
-                .append("，适合").append(occasion).append("出行。");
+        if (c.dress() != null) {
+            sb.append(c.dress().label()).append("配").append(c.shoes().label());
+        } else {
+            sb.append(c.top().label()).append("配").append(c.bottom().label()).append("和").append(c.shoes().label());
+        }
+        sb.append("，适合").append(occasion).append("出行。");
         return sb.toString();
     }
 
     private String buildReplaceReason(Combo combo, ItemInfo replaced) {
-        String other = combo.bottom() != null ? combo.bottom().label() : "";
+        ItemInfo other = null;
+        if (combo.dress() != null && combo.dress() != replaced) {
+            other = combo.dress();
+        } else if (combo.shoes() != null && combo.shoes() != replaced) {
+            other = combo.shoes();
+        } else if (combo.top() != null && combo.top() != replaced) {
+            other = combo.top();
+        } else if (combo.bottom() != null && combo.bottom() != replaced) {
+            other = combo.bottom();
+        }
         String newLabel = replaced.label();
-        if (other.isEmpty() || other.equals(newLabel)) {
+        if (other == null || other.label().isEmpty() || other.label().equals(newLabel)) {
             return newLabel + "适合当天气温，其余衣物保持不变。";
         }
-        return newLabel + "与" + other + "适合当天气温，其余衣物保持不变。";
+        return newLabel + "与" + other.label() + "适合当天气温，其余衣物保持不变。";
     }
 
     /**
-     * 无法生成推荐时区分两类缺失：
-     * 1. 必然无法推荐的结构性缺失（完全没有上装/下装/鞋履）——提示去衣橱补充；
-     * 2. 结构完整但当前天气/场合下没有合适单品——在推荐页说明筛选结果。
+     * 无法生成推荐时区分三类原因：
+     * 1. 衣橱结构上无法组成基本搭配（缺少 上装+裤装/裙装 或 连体装、或缺少鞋履）—— WARDROBE_INCOMPLETE；
+     * 2. 结构完整但当前天气/场合下组成基本搭配所需的品类没有合适单品—— NO_MATCHING_ITEMS；
+     * 3. 结构完整且有可选单品，但所有候选组合都已被整套拒绝—— ALL_COMBINATIONS_REJECTED。
      */
     private BizException wardrobeUnavailable(int userId, Weather weather, String occasion, EngineContext ctx) {
         Map<Integer, TagOption> tags = ctx.tags;
         List<ClothingItem> ownedItems = clothingItemMapper.selectList(Wrappers.<ClothingItem>lambdaQuery()
                 .eq(ClothingItem::getOwnerId, userId).eq(ClothingItem::getStatus, Constants.ITEM_STATUS_NORMAL));
         Map<String, Integer> ownedCounts = new LinkedHashMap<>();
-        for (String c : ALL_CATEGORIES) {
+        for (String c : CORE_CATEGORIES) {
             ownedCounts.put(c, 0);
         }
         for (ClothingItem ci : ownedItems) {
@@ -1479,24 +1533,69 @@ public class RecommendServiceImpl implements RecommendService {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("field", "wardrobe");
         data.put("ownedCounts", ownedCounts);
-        List<String> missing = new ArrayList<>();
-        for (String c : REQUIRED_CATEGORIES) {
-            if (ownedCounts.getOrDefault(c, 0) == 0) {
-                missing.add(c);
+
+        int ownedTop = ownedCounts.getOrDefault("上装", 0);
+        int ownedPants = ownedCounts.getOrDefault("裤装", 0);
+        int ownedSkirt = ownedCounts.getOrDefault("裙装", 0);
+        int ownedDress = ownedCounts.getOrDefault("连体装", 0);
+        int ownedShoes = ownedCounts.getOrDefault("鞋履", 0);
+        boolean ownedSeparates = ownedTop > 0 && (ownedPants > 0 || ownedSkirt > 0);
+        boolean ownedOnePiece = ownedDress > 0;
+        if (ownedShoes == 0 || (!ownedSeparates && !ownedOnePiece)) {
+            List<String> missing = new ArrayList<>();
+            if (!ownedSeparates && !ownedOnePiece) {
+                if (ownedTop == 0) {
+                    missing.add("上装");
+                }
+                if (ownedPants == 0 && ownedSkirt == 0) {
+                    missing.add("裤装");
+                    missing.add("裙装");
+                } else {
+                    if (ownedPants == 0) {
+                        missing.add("裤装");
+                    }
+                    if (ownedSkirt == 0) {
+                        missing.add("裙装");
+                    }
+                }
+                if (ownedDress == 0) {
+                    missing.add("连体装");
+                }
             }
-        }
-        if (!missing.isEmpty()) {
+            if (ownedShoes == 0) {
+                missing.add("鞋履");
+            }
             data.put("reason", "WARDROBE_INCOMPLETE");
             data.put("missingCategories", missing);
             String msg = "衣橱中还缺" + String.join("、", missing)
-                    + "。一套完整搭配需要上装、下装和鞋履，请先到衣橱补充。";
+                    + "。一套基本搭配需要上装搭配裤装或裙装、或连体装，再加鞋履，请先到衣橱补充。";
             return new BizException(ErrorCode.INPUT_INVALID, msg, data);
         }
+
+        List<ItemInfo> tops = ctx.byCategory.getOrDefault("上装", List.of());
+        List<ItemInfo> pants = ctx.byCategory.getOrDefault("裤装", List.of());
+        List<ItemInfo> skirts = ctx.byCategory.getOrDefault("裙装", List.of());
+        List<ItemInfo> dresses = ctx.byCategory.getOrDefault("连体装", List.of());
+        List<ItemInfo> shoes = ctx.byCategory.getOrDefault("鞋履", List.of());
+        boolean filteredSeparates = !tops.isEmpty() && !(pants.isEmpty() && skirts.isEmpty());
+        boolean filteredOnePiece = !dresses.isEmpty();
         List<String> unavailable = new ArrayList<>();
-        for (String c : REQUIRED_CATEGORIES) {
-            if (ctx.byCategory.getOrDefault(c, List.of()).isEmpty()) {
-                unavailable.add(c);
+        if (ownedSeparates && !filteredSeparates) {
+            if (ownedTop > 0 && tops.isEmpty()) {
+                unavailable.add("上装");
             }
+            if (ownedPants > 0 && pants.isEmpty()) {
+                unavailable.add("裤装");
+            }
+            if (ownedSkirt > 0 && skirts.isEmpty()) {
+                unavailable.add("裙装");
+            }
+        }
+        if (ownedOnePiece && !filteredOnePiece) {
+            unavailable.add("连体装");
+        }
+        if (ownedShoes > 0 && shoes.isEmpty()) {
+            unavailable.add("鞋履");
         }
         String season = seasonLabel(ctx.temp);
         data.put("season", season);

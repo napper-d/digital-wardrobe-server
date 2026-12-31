@@ -18,7 +18,7 @@ import java.util.List;
 public interface OutfitMapper extends BaseMapper<Outfit> {
 
     @Select("SELECT * FROM outfit_item WHERE outfit_id = #{outfitId} "
-            + "ORDER BY FIELD(slot, '外套', '上装', '下装', '鞋履', '配饰'), item_id ASC")
+            + "ORDER BY FIELD(slot, '外套', '上装', '裤装', '裙装', '连体装', '套装与专用服装', '家居服', '鞋履', '配饰', '其他'), item_id ASC")
     List<OutfitItem> selectItems(@Param("outfitId") int outfitId);
 
     @Insert("INSERT INTO outfit_item (outfit_id, item_id, slot) VALUES (#{outfitId}, #{itemId}, #{slot})")

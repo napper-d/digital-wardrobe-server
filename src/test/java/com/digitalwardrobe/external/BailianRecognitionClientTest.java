@@ -112,10 +112,36 @@ class BailianRecognitionClientTest {
         RecognitionClient.RecognitionResult r = client.parseContent(content);
         assertTrue(r.recognized());
         Map<String, String> values = values(r);
-        assertEquals("下装", values.get("品类"));
-        assertEquals("直筒牛仔裤", values.get("子类"));
+        assertEquals("裤装", values.get("品类"));
+        assertEquals("牛仔裤", values.get("子类"));
         assertEquals("藏青", values.get("颜色"));
         assertEquals("秋冬", values.get("季节"));
+    }
+
+    @Test
+    void recognizesTenCategoryDictionary() {
+        String content = "{\"品类\":\"连体装\",\"子类\":\"连衣裙\",\"颜色\":\"蓝色\",\"季节\":\"夏\",\"置信度\":0.9}";
+        RecognitionClient.RecognitionResult r = client.parseContent(content);
+        assertTrue(r.recognized());
+        assertEquals("连体装", values(r).get("品类"));
+        assertEquals("连衣裙", values(r).get("子类"));
+
+        String skirt = "{\"品类\":\"裙装\",\"子类\":\"A字裙\",\"颜色\":\"黑色\",\"季节\":\"春秋\",\"置信度\":0.8}";
+        RecognitionClient.RecognitionResult r2 = client.parseContent(skirt);
+        assertTrue(r2.recognized());
+        assertEquals("裙装", values(r2).get("品类"));
+        assertEquals("A字裙", values(r2).get("子类"));
+
+        String coat = "{\"品类\":\"外套\",\"子类\":\"大衣\",\"颜色\":\"卡其色\",\"季节\":\"冬\",\"置信度\":0.85}";
+        RecognitionClient.RecognitionResult r3 = client.parseContent(coat);
+        assertTrue(r3.recognized());
+        assertEquals("呢大衣", values(r3).get("子类"));
+
+        // 子类必须属于对应品类：半身裙不属于上装
+        String mismatch = "{\"品类\":\"上装\",\"子类\":\"半身裙\",\"颜色\":\"白色\",\"季节\":\"夏\",\"置信度\":0.8}";
+        RecognitionClient.RecognitionResult r4 = client.parseContent(mismatch);
+        assertTrue(r4.recognized());
+        assertFalse(values(r4).containsKey("子类"));
     }
 
     private static Map<String, String> values(RecognitionClient.RecognitionResult r) {
@@ -126,19 +152,29 @@ class BailianRecognitionClientTest {
         return m;
     }
 
-    /** 与 db/02-data.sql 一致的标签字典种子数据。 */
+    /** 与 db/02-data.sql 一致的标签字典种子数据（10 个品类、91 个子类）。 */
     private static List<TagOption> seedTags() {
         List<TagOption> tags = new ArrayList<>();
         int[] seq = {0};
-        String[][] categories = {{"1", "外套"}, {"2", "上装"}, {"3", "下装"}, {"4", "鞋履"}, {"5", "配饰"}};
+        String[][] categories = {{"1", "外套"}, {"2", "上装"}, {"3", "裤装"}, {"4", "鞋履"}, {"5", "配饰"},
+                {"6", "裙装"}, {"7", "连体装"}, {"8", "套装与专用服装"}, {"9", "家居服"}, {"10", "其他"}};
         for (String[] c : categories) {
             tags.add(tag(1, null, c[1], Integer.parseInt(c[0])));
         }
-        addSubs(tags, 1, seq, "风衣", "夹克", "羽绒服", "大衣", "西装外套");
-        addSubs(tags, 2, seq, "衬衫", "T恤", "卫衣", "毛衣", "针织衫", "背心");
-        addSubs(tags, 3, seq, "直筒牛仔裤", "牛仔裤", "长裤", "休闲裤", "西裤", "短裤", "半身裙", "阔腿裤");
-        addSubs(tags, 4, seq, "板鞋", "运动鞋", "皮鞋", "靴子", "凉鞋", "帆布鞋");
-        addSubs(tags, 5, seq, "帽子", "围巾", "背包", "腰带");
+        addSubs(tags, 1, seq, "羽绒服", "棉服", "保暖外套", "呢大衣", "风衣", "西装外套", "夹克", "牛仔外套", "皮衣",
+                "棒球服", "飞行夹克", "冲锋衣", "防晒衣", "抓绒外套", "马甲", "羽绒马甲", "运动外套", "雨衣");
+        addSubs(tags, 2, seq, "T恤", "Polo衫", "衬衣", "毛衣", "针织衫", "针织开衫", "卫衣", "连帽卫衣", "背心",
+                "吊带衫", "打底衫", "雪纺衫");
+        addSubs(tags, 3, seq, "牛仔裤", "运动裤", "卫裤", "休闲裤", "西裤", "工装裤", "束脚裤", "阔腿裤", "打底裤",
+                "瑜伽裤", "骑行裤", "短裤", "牛仔短裤", "运动短裤", "西装短裤", "背带裤");
+        addSubs(tags, 4, seq, "运动鞋", "跑鞋", "帆布鞋", "板鞋", "皮鞋", "乐福鞋", "高跟鞋", "平底鞋", "凉鞋",
+                "拖鞋", "短靴", "长靴", "雪地靴");
+        addSubs(tags, 5, seq, "围巾", "丝巾", "帽子", "手套", "袜子", "领带", "腰带");
+        addSubs(tags, 6, seq, "半身裙", "百褶裙", "牛仔裙", "A字裙", "长裙", "短裙");
+        addSubs(tags, 7, seq, "连衣裙", "针织连衣裙", "衬衣裙", "吊带连衣裙", "背带裙", "连体裤", "连体短裤");
+        addSubs(tags, 8, seq, "西装套装", "运动套装", "休闲套装", "旗袍", "汉服", "礼服");
+        addSubs(tags, 9, seq, "保暖内衣", "秋衣", "秋裤", "睡衣", "家居服");
+        addSubs(tags, 10, seq, "其他");
         int colorId = 31;
         for (String c : new String[]{"黑色", "白色", "米色", "浅米色", "灰色", "蓝色", "浅蓝", "藏青", "绿色",
                 "薄荷绿", "红色", "粉色", "黄色", "棕色", "卡其色", "紫色", "橙色", "花色"}) {

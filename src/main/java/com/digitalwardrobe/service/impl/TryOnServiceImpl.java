@@ -114,7 +114,8 @@ public class TryOnServiceImpl implements TryOnService {
     private static final String STATUS_FAILED = "已失败";
     private static final String STATUS_RESULT_REJECTED = "结果拒绝";
 
-    private static final List<String> SLOT_ORDER = List.of("外套", "上装", "下装", "鞋履", "配饰");
+    private static final List<String> SLOT_ORDER = List.of("外套", "上装", "裤装", "裙装", "连体装",
+            "套装与专用服装", "家居服", "鞋履", "配饰");
     private static final String DEFAULT_TASK_NAME = "自选搭配";
 
     private final BodyProfileMapper bodyProfileMapper;
@@ -1163,7 +1164,9 @@ public class TryOnServiceImpl implements TryOnService {
     }
 
     /**
-     * 校验搭配衣物：归属、当前可用性、每类一件、至少包含上装（或外套）与下装；返回按部位排序的结果。
+     * 校验搭配衣物：归属、当前可用性、每类一件，搭配完整性按
+     * “上装（或外套）+ 裤装/裙装”或“连体装/套装与专用服装”判定；鞋履、配饰、家居服可选。
+     * 返回按部位排序的结果。
      */
     private List<ItemSlot> validateAndBuildSlots(int userId, List<Integer> rawIds) {
         if (rawIds == null || rawIds.isEmpty()) {
@@ -1198,8 +1201,9 @@ public class TryOnServiceImpl implements TryOnService {
         Map<Integer, TagOption> tags = tagMap();
         Map<String, Integer> seen = new HashMap<>();
         List<ItemSlot> slots = new ArrayList<>();
-        boolean hasTop = false;
+        boolean hasUpper = false;
         boolean hasBottom = false;
+        boolean hasOnePiece = false;
         for (Integer id : ids) {
             ClothingItem ci = clothingItemMapper.selectById(id);
             if (ci == null || ci.getStatus() == null || ci.getStatus() != Constants.ITEM_STATUS_NORMAL) {
@@ -1226,24 +1230,28 @@ public class TryOnServiceImpl implements TryOnService {
             }
             slots.add(new ItemSlot(id, slot, label));
             if ("上装".equals(slot) || "外套".equals(slot)) {
-                hasTop = true;
+                hasUpper = true;
             }
-            if ("下装".equals(slot)) {
+            if ("裤装".equals(slot) || "裙装".equals(slot)) {
                 hasBottom = true;
             }
+            if ("连体装".equals(slot) || "套装与专用服装".equals(slot)) {
+                hasOnePiece = true;
+            }
         }
-        if (!hasTop || !hasBottom) {
+        if (!hasOnePiece && (!hasUpper || !hasBottom)) {
             List<String> missing = new ArrayList<>();
-            if (!hasTop) {
+            if (!hasUpper) {
                 missing.add("上装或外套");
             }
             if (!hasBottom) {
-                missing.add("下装");
+                missing.add("裤装或裙装");
             }
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("field", "itemIds");
             data.put("missing", missing);
-            throw new BizException(ErrorCode.INPUT_INVALID, "搭配不完整，还需补充：" + String.join("、", missing), data);
+            throw new BizException(ErrorCode.INPUT_INVALID,
+                    "搭配不完整，还需补充：" + String.join("、", missing) + "（或选择连体装/套装与专用服装）", data);
         }
         slots.sort(Comparator.comparingInt(s -> SLOT_ORDER.indexOf(s.slot())));
         return slots;

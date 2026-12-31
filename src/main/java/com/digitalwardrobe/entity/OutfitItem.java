@@ -8,6 +8,6 @@ import lombok.Data;
 public class OutfitItem {
     private Integer outfitId;
     private Integer itemId;
-    /** 部位：外套/上装/下装/鞋履/配饰 */
+    /** 部位：外套/上装/裤装/裙装/连体装/套装与专用服装/家居服/鞋履/配饰 */
     private String slot;
 }

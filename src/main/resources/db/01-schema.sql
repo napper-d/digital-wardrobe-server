@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS outfit (
 CREATE TABLE IF NOT EXISTS outfit_item (
     outfit_id INT         NOT NULL COMMENT '所属搭配',
     item_id   INT         NOT NULL COMMENT '关联衣物',
-    slot      VARCHAR(16) NOT NULL COMMENT '部位：外套/上装/下装/鞋履/配饰',
+    slot      VARCHAR(16) NOT NULL COMMENT '部位：外套/上装/裤装/裙装/连体装/套装与专用服装/家居服/鞋履/配饰',
     PRIMARY KEY (outfit_id, item_id),
     UNIQUE KEY uk_outfit_slot (outfit_id, slot)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='搭配成员';
