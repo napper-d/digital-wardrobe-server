@@ -50,8 +50,8 @@ app:
   temp-photo-ttl-hours: ${TEMP_PHOTO_TTL_HOURS:24}
   # 照片访问地址签名密钥（本地存储用；生产务必改成随机值）
   sign-secret: ${APP_SIGN_SECRET:digital-wardrobe-local-sign-secret-change-me}
-  # 临时访问地址有效期（秒）
-  access-url-ttl-seconds: ${ACCESS_URL_TTL_SECONDS:1800}
+  # 临时访问地址有效期（秒），按需求规约不超过 10 分钟
+  access-url-ttl-seconds: ${ACCESS_URL_TTL_SECONDS:600}
   # 开发联调开关：true 时外部服务（微信/天气/识别/试穿）返回本地模拟结果，默认 false 走真实接口
   dev-stub: ${DEV_STUB_ENABLED:false}
   wechat:
@@ -72,6 +72,19 @@ app:
     type: ${STORAGE_TYPE:local}
     local-dir: ${STORAGE_LOCAL_DIR:./data/photos}
     public-base-url: ${STORAGE_PUBLIC_BASE_URL:}
+    cos-secret-id: ${STORAGE_COS_SECRET_ID:}
+    cos-secret-key: ${STORAGE_COS_SECRET_KEY:}
+    cos-region: ${STORAGE_COS_REGION:ap-shanghai}
+    cos-bucket: ${STORAGE_COS_BUCKET:}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
 
 logging:
   level:

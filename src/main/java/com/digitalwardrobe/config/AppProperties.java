@@ -12,8 +12,15 @@ public class AppProperties {
     private int sessionTtlHours = 168;
     private int tempPhotoTtlHours = 24;
     private String signSecret = "digital-wardrobe-local-sign-secret-change-me";
-    private int accessUrlTtlSeconds = 1800;
+    private int accessUrlTtlSeconds = 600;
     private boolean devStub = false;
+
+    /**
+     * 需求规约要求私有图片临时访问凭证不超过 10 分钟，配置超过上限时按 600 秒处理。
+     */
+    public int getAccessUrlTtlSeconds() {
+        return Math.max(1, Math.min(accessUrlTtlSeconds, 600));
+    }
 
     private Wechat wechat = new Wechat();
     private Qweather qweather = new Qweather();
@@ -48,5 +55,9 @@ public class AppProperties {
         private String type = "local";
         private String localDir = "./data/photos";
         private String publicBaseUrl = "";
+        private String cosSecretId = "";
+        private String cosSecretKey = "";
+        private String cosRegion = "ap-shanghai";
+        private String cosBucket = "";
     }
 }
