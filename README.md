@@ -86,7 +86,7 @@ docker run -p 8080:8080 --env-file .env digital-wardrobe-server
 - 镜像仅包含 JRE 21 与可执行 jar，日志直接打到 stdout；`/actuator/health` 提供健康检查。
 - 会话与照片访问地址均为无状态签名，可直接部署多实例。
 - 云端需要提供可访问的 MySQL 8 和持久化对象存储：推荐 `STORAGE_TYPE=cos` 并配置 `STORAGE_COS_*`，照片不再依赖容器本地目录。
-- 微信云托管部署时，小程序 `utils/config.js` 切换 `mode: 'cloud'`、填写 `cloudEnv` 和 `publicBaseUrl`；普通业务请求走 `wx.cloud.callContainer`，照片上传走 `publicBaseUrl` 的 multipart 接口。
+- 微信云托管部署时，小程序 `utils/config.js` 切换 `mode: 'cloud'`、填写 `cloudEnv` 和 `publicBaseUrl`；普通业务请求走 `wx.cloud.callContainer`，照片上传走 `publicBaseUrl` 的 multipart 接口。云托管服务名填 `wardrobe-server`（服务名最多 20 个字符），与 `cloudService` 保持一致。
 - 先用 `DEV_STUB_ENABLED=true` 验证登录、首页、衣橱、上传、推荐和试穿链路；真实模式再配置外部服务凭据。
 
 ## 测试
